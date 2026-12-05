@@ -403,10 +403,12 @@ class FlattenDialog(QDialog):
             form.addRow(label, w)
         lay.addLayout(form)
 
+        checks = QHBoxLayout()
         self.chk_changes = QCheckBox("仅显示有变化的日期")
         self.chk_include = QCheckBox("包含暂停 / 埋藏卡（默认排除）")
-        for w in (self.chk_changes, self.chk_include):
-            lay.addWidget(w)
+        checks.addWidget(self.chk_changes)
+        checks.addWidget(self.chk_include)
+        lay.addLayout(checks)
 
         row = QHBoxLayout()
         self.btn_sim = QPushButton("模拟展平")
@@ -602,6 +604,7 @@ class FlattenDialog(QDialog):
             self._render(self._last)
 
     def _render(self, r):
+        self.table.clearSpans()
         self.table.setRowCount(0)
         only = self.chk_changes.isChecked()
         # 已展平且参数不变时，各日数量相同；若仍只显示变化行就只剩合计，
@@ -650,10 +653,16 @@ class FlattenDialog(QDialog):
             notes.append("查到 %d 张，实际纳入 %d 张（部分卡缺少 due 字段）"
                          % (d["found"], r["total"]))
         if notes:
-            row = self.table.rowCount(); self.table.insertRow(row)
-            self.table.setItem(row, 0, QTableWidgetItem("｜".join(notes)))
-            for col in (1, 2, 3):
-                self.table.setItem(row, col, QTableWidgetItem(""))
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            text = "｜".join(notes)
+            # 通知行横跨全部列，避免长提示被单列宽度截断
+            self.table.setSpan(row, 0, 1, self.table.columnCount())
+            item = QTableWidgetItem(text)
+            item.setToolTip(text)
+            item.setWordWrap(True)
+            self.table.setItem(row, 0, item)
+            self.table.resizeRowToContents(row)
 
     # ---------- 应用 / 回滚（写卡期间禁用按钮，主线程不阻塞） ----------
     def on_apply(self):
