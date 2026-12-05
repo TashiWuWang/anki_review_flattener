@@ -125,6 +125,9 @@ def write_due(pairs, today, cancel=None):
     pairs: [(cardId, 绝对 due)]；按「相对今天的天数」分组，调用 AnkiConnect
     原生调度命令 setDueDate（一次可带一批同天到期的卡）。
 
+    返回 (failed_ids, last_err)：failed_ids 是真正没写成功的 card id 列表，
+    调用方据此只把成功的移动记入回滚日志，避免回滚改到没动过的卡。
+
     【为什么不用 setSpecificValueOfCard 写 due】
     Anki 26 + 新版 AnkiConnect 把 due/ivl/memory_state 列为 protected state，
     直接写会返回 "Use native scheduling commands for protected state."，
@@ -136,16 +139,18 @@ def write_due(pairs, today, cancel=None):
     后续调度依据的是 memory_state，不使用当前 interval，因此记忆状态不受影响。
     """
     if not pairs:
-        return 0
+        return [], None
     buckets = {}
     for cid, due in pairs:
         r = int(due) - int(today)
         buckets.setdefault(r, []).append(int(cid))
 
-    errors, last_err = 0, None
+    failed_ids, last_err = [], None
+    total = sum(len(v) for v in buckets.values())
     for r, cids in sorted(buckets.items()):
         if cancel is not None and cancel.is_set():
-            break
+            failed_ids.extend(cids)
+            continue
         # 负数天数（回滚到逾期）部分版本不接受；失败时退到 0（今天到期）
         candidates = [str(r)] if r >= 0 else [str(r), "0"]
         ok = False
@@ -156,21 +161,28 @@ def write_due(pairs, today, cancel=None):
                 break
             except Exception as e:
                 last_err = e
-        if not ok:
-            # 老版 AnkiConnect 若没有 setDueDate，再尝试直接写字段
-            try:
-                actions = [{"action": "setSpecificValueOfCard", "version": 6,
-                            "params": {"card": cid, "keys": ["due"],
-                                       "newValues": [str(int(today) + r)],
-                                       "warning_check": True}} for cid in cids]
-                ok = (multi(actions) == 0)
-            except Exception as e:
-                last_err = e
-        if not ok:
-            errors += len(cids)
-    if errors == sum(len(v) for v in buckets.values()) and last_err:
-        raise RuntimeError("setDueDate 写入失败（%d 张）：%s" % (errors, last_err))
-    return errors
+        if ok:
+            continue
+        # 老版 AnkiConnect 若没有 setDueDate，再尝试逐卡直接写字段。
+        # multi 的子错误是隔离的，必须逐条看，不能只看外层 error。
+        actions = [{"action": "setSpecificValueOfCard", "version": 6,
+                    "params": {"card": cid, "keys": ["due"],
+                               "newValues": [str(int(today) + r)],
+                               "warning_check": True}} for cid in cids]
+        try:
+            replies = ac("multi", actions=actions) or []
+        except Exception as e:
+            last_err = e
+            replies = []
+        for cid, rep in zip(cids, replies):
+            if not isinstance(rep, dict) or rep.get("error"):
+                failed_ids.append(int(cid))
+        if len(replies) < len(cids):
+            # 缺失的响应不能当成成功
+            failed_ids.extend(cids[len(replies):])
+    if failed_ids and len(failed_ids) == total and last_err:
+        raise RuntimeError("setDueDate 写入失败（%d 张）：%s" % (len(failed_ids), last_err))
+    return failed_ids, last_err
 
 
 # ==================== 保留率 / 范围 / 配额 ====================
@@ -559,14 +571,25 @@ class FlattenDialog(QDialog):
         ) != QMessageBox.StandardButton.Yes:
             return
         moves = list(self._moves)
-        today = self._last.get("today") if self._last else None
-        if today is None:
+        plan_today = self._last.get("today") if self._last else None
+        if plan_today is None:
             QMessageBox.critical(self, "错误", "无法标定今天，请重新模拟后再应用。")
             return
+
+        def apply_moves():
+            # 写入前重新标定：窗口开着跨过 Anki 日界时，旧方案的相对天数会整体错一天
+            now = calibrate_today()
+            if now is None:
+                raise RuntimeError("无法标定今天，请重新模拟后再应用。")
+            if now != int(plan_today):
+                raise RuntimeError(
+                    "Anki 日界已变化（方案基于 %s，当前 %s），请重新模拟后再应用。"
+                    % (plan_today, now))
+            return write_due([(c, n) for c, o, n in moves], now)
+
         self._set_enabled(False)
         self._status("正在写入 %d 张卡…" % len(moves))
-        run_bg(lambda: write_due([(c, n) for c, o, n in moves], today),
-               lambda ok, err: self._after_write(ok, err, moves, "应用"))
+        run_bg(apply_moves, lambda ok, result: self._after_write(ok, result, moves, "应用"))
 
     def on_undo(self):
         if self.combo_undo.currentIndex() <= 0:
@@ -579,60 +602,84 @@ class FlattenDialog(QDialog):
                 if e.get("id") == bid and not e.get("rolled_back"):
                     moves = e.get("moves", [])
                     if not moves:
-                        return logs, None, 0
+                        return logs, None, [], None
                     # 回滚可能发生在隔天，必须按「当前今天」重新标定，
                     # 才能把日志里的绝对 due 正确换算成 setDueDate 的相对天数
                     today = calibrate_today()
                     if today is None:
                         raise RuntimeError("回滚时无法标定今天。")
-                    err = write_due([(m[0], m[1]) for m in moves], today)
-                    e["rolled_back"] = True
-                    return logs, moves, err
-            return logs, None, 0
+                    failed, last_err = write_due([(m[0], m[1]) for m in moves], today)
+                    e["rollback_failed"] = [int(x) for x in failed]
+                    # 有失败就留在撤销历史里允许重试；全成功才标记已回滚
+                    if not failed:
+                        e["rolled_back"] = True
+                    return logs, moves, failed, last_err
+            return logs, None, [], None
 
         self._set_enabled(False)
         self._status("正在回滚…")
         run_bg(load_and_rollback, self._after_rollback)
 
-    def _after_write(self, ok, err, moves, title):
+    def _after_write(self, ok, result, moves, title):
         if not ok:
             self._set_enabled(True)
             self._status("写入失败")
-            QMessageBox.critical(self, "错误", "写入失败：%s" % err)
+            QMessageBox.critical(self, "错误", "写入失败：%s" % result)
             return
-        # 日志写入也放后台，主线程绝不发起 ac()
-        entry = {"id": datetime.now().strftime("%Y%m%d_%H%M%S"),
-                 "time": datetime.now().isoformat(),
-                 "moves": [list(m) for m in moves], "rolled_back": False}
+        failed, last_err = result
+        failed_set = set(int(x) for x in failed)
+        success = [m for m in moves if int(m[0]) not in failed_set]
+        err = len(failed_set)
+        # 只把真正写成功的卡记入撤销日志；失败卡若回滚会被错误地改回原日期
+        if success:
+            entry = {"id": datetime.now().strftime("%Y%m%d_%H%M%S"),
+                     "time": datetime.now().isoformat(),
+                     "moves": [list(m) for m in success],
+                     "failed": [int(x) for x in failed],
+                     "rolled_back": False}
 
-        def save():
-            cur = load_json(F_LOG, [])
-            cur.append(entry)
-            save_json(F_LOG, cur[-10:])
-            return cur[-10:]
+            def save():
+                cur = load_json(F_LOG, [])
+                cur.append(entry)
+                save_json(F_LOG, cur[-10:])
+                return cur[-10:]
 
-        run_bg(save, self._refresh_undo)
+            run_bg(save, self._refresh_undo)
         self._set_enabled(True)
-        self._status("%s完成：%d 张成功%s" %
-                     (title, len(moves) - err, "，%d 张失败" % err if err else ""))
-        QMessageBox.information(self, "完成", "%s %d 张卡%s" %
-                                (title, len(moves) - err, "，%d 张失败" % err if err else ""))
+        detail = "，%d 张失败" % err if err else ""
+        self._status("%s完成：%d 张成功%s" % (title, len(success), detail))
+        if err and last_err:
+            QMessageBox.warning(self, "完成", "%s %d 张卡%s\n\n%s" %
+                                (title, len(success), detail, last_err))
+        else:
+            QMessageBox.information(self, "完成", "%s %d 张卡%s" %
+                                    (title, len(success), detail))
         self.on_sim()
 
     def _after_rollback(self, ok, data):
-        logs, moves, err = data if ok else ([], None, 0)
+        if not ok:
+            self._set_enabled(True)
+            self._status("回滚失败")
+            QMessageBox.critical(self, "错误", "回滚失败：%s" % data)
+            return
+        logs, moves, failed, last_err = data
         if moves is None:
             self._set_enabled(True)
             self._status("就绪")
             QMessageBox.information(self, "提示", "该批次没有记录或已回滚。")
             return
+        err = len(failed)
         run_bg(lambda: (save_json(F_LOG, logs[-10:]), logs[-10:])[1],
                self._refresh_undo)
         self._set_enabled(True)
-        self._status("回滚完成：%d 张成功%s" %
-                     (len(moves) - err, "，%d 张失败" % err if err else ""))
-        QMessageBox.information(self, "完成", "已回滚 %d 张卡%s" %
-                                (len(moves) - err, "，%d 张失败" % err if err else ""))
+        detail = "，%d 张失败" % err if err else ""
+        self._status("回滚完成：%d 张成功%s" % (len(moves) - err, detail))
+        if err and last_err:
+            QMessageBox.warning(self, "完成", "已回滚 %d 张卡%s\n\n%s" %
+                                (len(moves) - err, detail, last_err))
+        else:
+            QMessageBox.information(self, "完成", "已回滚 %d 张卡%s" %
+                                    (len(moves) - err, detail))
         self.on_sim()
 
     def _refresh_undo(self, ok, logs):
