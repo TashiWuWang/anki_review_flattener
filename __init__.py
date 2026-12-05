@@ -660,7 +660,6 @@ class FlattenDialog(QDialog):
             self.table.setSpan(row, 0, 1, self.table.columnCount())
             item = QTableWidgetItem(text)
             item.setToolTip(text)
-            item.setWordWrap(True)
             self.table.setItem(row, 0, item)
             self.table.resizeRowToContents(row)
 
