@@ -52,7 +52,7 @@ _seq = 0
 _batch_seq = 0
 _channels = {}
 _MENU_ADDED = False
-_ANCHOR_DATE = None     # 标定 today 时的本地日期，用于表格日期与 Anki 日界对齐
+_ANCHOR_DATE = None     # 日期锚点（Anki 日界或回退探测），用于表格日期对齐
 _ANCHOR_DAY = None
 
 
@@ -266,7 +266,9 @@ def anki_day_info():
     day_cutoff 是按用户配置的「新一天开始时间」算出的当天起点时间戳，
     转成 date 即 Anki 意义上的今天，表头日期据此锚定，跨日界也不会偏一天。
     两次读取独立 try：某版本缺 day_cutoff 时，仍要把 today 交出去，
-    避免整个回退到后台 due 探测。读不到分别返回 None。
+    避免整个回退到后台 due 探测。
+    字段仍缺失时，用集合创建时间 crt 推导：Anki 的 crt 就是第一个 Anki 日的
+    起点（本地日界时刻，实测为 04:00），crt + today * 86400 即当天起点。
     """
     today, anchor = None, None
     try:
@@ -278,6 +280,15 @@ def anki_day_info():
         anchor = datetime.fromtimestamp(cutoff).date()
     except Exception:
         pass
+    if today is None or anchor is None:
+        try:
+            crt = int(mw.col.crt)
+            if today is None:
+                today = int((time.time() - crt) // 86400)
+            if anchor is None:
+                anchor = datetime.fromtimestamp(crt + int(today) * 86400).date()
+        except Exception:
+            pass
     return today, anchor
 
 
@@ -434,7 +445,6 @@ class _WrapDelegate(QStyledItemDelegate):
 
     def paint(self, painter, option, index):
         opt, doc = self._doc(option, index)
-        text = opt.text
         opt.text = ""
         QApplication.style().drawControl(QStyle.ControlElement.CE_ItemViewItem,
                                          opt, painter)
@@ -459,12 +469,16 @@ class FlattenDialog(QDialog):
         self._moves, self._last = [], None
         self._closed = False
         self._settings_dirty = False
+        self._save_seq = 0
         self._channel = "sim:%d" % id(self)
+        self._deck_channel = "decks:%d" % id(self)
+        self._init_channel = "init:%d" % id(self)
         self._build_ui()
         self._status("正在连接 Anki-Connect…")
         self._set_enabled(False)
         # 初始化三次读取合并成一次后台往返，避免连续阻塞
-        run_bg(self._load_all, self._on_init_data, owner=self)
+        run_bg(self._load_all, self._on_init_data,
+               channel=self._init_channel, owner=self)
 
     # ---------- UI ----------
     def _build_ui(self):
@@ -550,7 +564,8 @@ class FlattenDialog(QDialog):
         self._status("正在重新连接 Anki-Connect…")
         self._set_enabled(False)
         self.btn_retry.setVisible(False)
-        run_bg(self._load_all, self._on_init_data, owner=self)
+        run_bg(self._load_all, self._on_init_data,
+               channel=self._init_channel, owner=self)
 
     def _on_init_data(self, ok, data):
         if not ok:
@@ -642,17 +657,26 @@ class FlattenDialog(QDialog):
             return
         self._settings_dirty = False
         payload = self._snapshot()  # 必须在主线程取值，worker 不碰 Qt 对象
+        self._save_seq += 1
+        seq = self._save_seq
 
         def done(ok, err):
-            if not ok and owner_alive(self):
+            if not owner_alive(self):
+                return
+            if not ok:
+                # 写失败要恢复脏标记，关窗时才能同步重试，否则这次改动直接丢
+                self._settings_dirty = True
                 self._status("设置保存失败：%s" % err)
+            elif seq == self._save_seq:
+                self._settings_dirty = False
 
         run_bg(lambda: save_json(F_SETTINGS, payload), done, owner=self)
 
     def _on_depth(self):
         saved = self.combo_deck.currentData() or ""
         run_bg(lambda: ac("deckNamesAndIds") or {},
-               lambda ok, v: self._apply_decks(v if ok else {}, saved), owner=self)
+               lambda ok, v: self._apply_decks(v if ok else {}, saved),
+               channel=self._deck_channel, owner=self)
         self._changed()
 
     def _snapshot(self):
@@ -702,11 +726,16 @@ class FlattenDialog(QDialog):
         self.table.clearSpans()
         self.table.setRowCount(0)
         only = self.chk_changes.isChecked()
-        # 已展平且参数不变时，各日数量相同；若仍只显示变化行就只剩合计，
-        # 容易被误认为不能再次展平。此时自动退化为显示全部日期并提示。
-        changed = sum(1 for i, n in enumerate(r["new_c"]) if r["old_c"][i] != n)
-        if r["overdue"]:
-            changed += 1
+        # 变化与否看实际卡片是否被移动，不能只看每日数量：数量相等时也可能按保留率对调。
+        # touched 记录真正受影响的日期（按新 due 反算窗口下标）。
+        touched = set()
+        plan_today = r.get("today")
+        if plan_today is not None:
+            for _, _, new_due in r.get("moves", []):
+                idx = int(new_due) - int(plan_today) - int(r["start_r"])
+                if 0 <= idx < len(r["new_c"]):
+                    touched.add(idx)
+        changed = len(r.get("moves", []))
         degraded = only and changed == 0
         if degraded:
             only = False
@@ -717,8 +746,8 @@ class FlattenDialog(QDialog):
         else:
             base = datetime.now().date()
 
-        def add(label, o, n):
-            if only and label != "合计" and o == n:
+        def add(label, o, n, idx=None, force=False):
+            if only and label != "合计" and not force and idx not in touched:
                 return
             i = self.table.rowCount(); self.table.insertRow(i)
             d = n - o
@@ -728,9 +757,9 @@ class FlattenDialog(QDialog):
 
         for i, n in enumerate(r["new_c"]):
             add((base + timedelta(days=r["start_r"] + i)).strftime("%m-%d"),
-                r["old_c"][i], n)
+                r["old_c"][i], n, idx=i)
         if r["overdue"]:
-            add("逾期/今日积压", r["overdue"], 0)
+            add("逾期/今日积压", r["overdue"], 0, force=True)
         add("合计", sum(r["old_c"]) + r["overdue"], sum(r["new_c"]))
 
         d = r["diag"]
@@ -740,10 +769,13 @@ class FlattenDialog(QDialog):
         else:
             notes.append("今日任务已完成，自动从明天开始排。")
         if degraded:
-            notes.append("各日已均衡，无变化；已显示全部日期，仍可再次模拟。")
+            notes.append("没有卡片需要调整；已显示全部日期，仍可再次模拟。")
+        swapped = len([i for i in touched if r["old_c"][i] == r["new_c"][i]])
+        if swapped:
+            notes.append("%d 天数量不变但有卡片按保留率对调，已在表中列出。" % swapped)
         if d["out_of_range"]:
             ids = d.get("out_ids") or []
-            notes.append("越界 %d 张（今天标定可能偏移）：%s%s" %
+            notes.append("越界 %d 张（查询后到期日变化或今天标定偏移）：%s%s" %
                          (d["out_of_range"], ",".join(str(i) for i in ids[:8]),
                           "…" if len(ids) > 8 else ""))
         if d["found"] == 0:
@@ -822,7 +854,14 @@ class FlattenDialog(QDialog):
     def on_undo(self):
         if self.combo_undo.currentIndex() <= 0:
             return
-        bid = self.combo_undo.currentText().split(" ")[0]
+        label = self.combo_undo.currentText()
+        if QMessageBox.question(
+                self, "确认回滚",
+                "确定回滚批次：%s\n\n将按记录把到期日改回写入前。" % label,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        bid = label.split(" ")[0]
         today_hint, anchor_hint = anki_day_info()
 
         def load_and_rollback():
@@ -964,7 +1003,9 @@ class FlattenDialog(QDialog):
             self._settings_dirty = False
             payload = self._snapshot()
             try:
-                save_json(F_SETTINGS, payload, timeout=CLOSE_SAVE_TIMEOUT)
+                # 不超过用户配置的全局超时，避免关窗反而等更久
+                timeout = min(CLOSE_SAVE_TIMEOUT, max(1, REQUEST_TIMEOUT))
+                save_json(F_SETTINGS, payload, timeout=timeout)
             except Exception:
                 pass
         super().closeEvent(event)
