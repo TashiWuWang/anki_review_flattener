@@ -76,6 +76,44 @@ def chunks(lst, size):
         yield lst[i:i + size]
 
 
+def as_int(value, default, low=None, high=None):
+    """设置值可能混入字符串/空值，逐项兜底，避免整个初始化抛异常。"""
+    try:
+        n = int(value)
+    except Exception:
+        n = int(default)
+    if low is not None:
+        n = max(int(low), n)
+    if high is not None:
+        n = min(int(high), n)
+    return n
+
+
+def as_bool(value, default=False):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(default)
+
+
+def sanitize_settings(raw):
+    """逐字段清洗持久化设置；坏值回退默认值，不影响其他字段。"""
+    s = dict(DEFAULTS)
+    if not isinstance(raw, dict):
+        return s
+    s["window_days"] = as_int(raw.get("window_days"), s["window_days"], 1, 365)
+    s["deck_depth"] = as_int(raw.get("deck_depth"), s["deck_depth"], 1, 5)
+    s["history_limit"] = as_int(raw.get("history_limit"), s["history_limit"],
+                                1, HISTORY_LIMIT_MAX)
+    s["only_changes"] = as_bool(raw.get("only_changes"), s["only_changes"])
+    s["include_suspended"] = as_bool(raw.get("include_suspended"), s["include_suspended"])
+    s["target_deck"] = str(raw.get("target_deck") or "")
+    return s
+
+
 # ==================== 后台调用（核心修复） ====================
 def run_bg(fn, on_done=None, channel=None, owner=None):
     """
@@ -350,7 +388,7 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
 
     diag = {"query": "", "found": 0, "overdue": 0,
             "in_window": 0, "out_of_range": 0, "out_ids": [], "today": None,
-            "pending_today": pending_today}
+            "pending_today": pending_today, "reviews_ok": True, "state_ok": True}
 
     # 一次范围查询把「逾期(负数) + 今天 + 窗口内未来」全部拿回。
     # deck:"A" 在 Anki 搜索里本来就匹配 A 及所有层级的子牌组，
@@ -363,7 +401,7 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
 
     empty = {"moves": [], "old_c": [0] * days, "new_c": [0] * days,
              "overdue": 0, "total": 0, "start_r": start_r,
-             "today": today, "anchor_date": anchor_date, "diag": diag}
+             "today": today, "anchor_date": anchor_date, "diag": diag, "snap": {}}
     if not ids:
         diag["today"] = today
         return empty
@@ -379,6 +417,17 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
             reviews.update(ac("getReviewsOfCards", cards=[str(i) for i in part]) or {})
     except Exception:
         reviews = {}
+        diag["reviews_ok"] = False
+
+    # 暂停/埋藏状态写入快照：模拟后到应用前若用户改了状态，必须拦截。
+    # cardsInfo 有 queue 时直接读；缺字段才回退到 Anki 搜索。
+    blocked = set()
+    if any("queue" not in i for i in infos.values()):
+        for q in ("is:suspended", "is:buried"):
+            try:
+                blocked |= set(find(q))
+            except Exception:
+                diag["state_ok"] = False
 
     if today is None:
         today = calibrate_today(anchor_date)
@@ -388,6 +437,7 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
     diag["today"] = today
 
     cards, old_c, overdue = [], [0] * days, 0
+    snap = {}
     for cid in ids:
         i = infos.get(cid)
         if not i or "due" not in i:
@@ -398,6 +448,12 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
             diag["out_of_range"] += 1
             diag["out_ids"].append(cid)
             continue
+        try:
+            queue = int(i.get("queue") or 0)
+        except (TypeError, ValueError):
+            queue = 0
+        is_blocked = queue < 0 or cid in blocked
+        snap[cid] = {"due": due, "blocked": is_blocked}
         rev = reviews.get(str(cid)) or reviews.get(cid) or []
         cards.append({"id": cid, "due": due,
                       "ivl": int(i.get("interval") or 0),
@@ -428,7 +484,7 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
 
     return {"moves": moves, "old_c": old_c, "new_c": target,
             "overdue": overdue, "total": len(cards), "start_r": start_r,
-            "today": today, "anchor_date": anchor_date, "diag": diag}
+            "today": today, "anchor_date": anchor_date, "diag": diag, "snap": snap}
 
 
 # ==================== 通知行自动换行 ====================
@@ -470,6 +526,8 @@ class FlattenDialog(QDialog):
         self._closed = False
         self._settings_dirty = False
         self._save_seq = 0
+        self._decks = {}
+        self._logs = []
         self._channel = "sim:%d" % id(self)
         self._deck_channel = "decks:%d" % id(self)
         self._init_channel = "init:%d" % id(self)
@@ -539,8 +597,8 @@ class FlattenDialog(QDialog):
         self.spin_depth.valueChanged.connect(self._on_depth)
         self.combo_deck.currentIndexChanged.connect(self._changed)
         self.chk_include.stateChanged.connect(self._changed)
-        self.spin_history.valueChanged.connect(self._changed)
-        self.chk_changes.stateChanged.connect(self._render_last)
+        self.spin_history.valueChanged.connect(self._on_history)
+        self.chk_changes.stateChanged.connect(self._on_changes_toggle)
 
         self._sim_timer = QTimer(self); self._sim_timer.setSingleShot(True)
         self._sim_timer.timeout.connect(self.on_sim)
@@ -576,22 +634,19 @@ class FlattenDialog(QDialog):
                 "无法连接 Anki-Connect：%s\n\n请确认插件已启用、端口为 %d。" % (data, AC_PORT))
             return
         settings, decks, logs = data
-        s = {**DEFAULTS, **settings}
+        s = sanitize_settings(settings)
+        self._decks = decks if isinstance(decks, dict) else {}
         block = [self.spin_days, self.spin_depth, self.spin_history, self.combo_deck,
                  self.chk_changes, self.chk_include]
         for w in block:
             w.blockSignals(True)
-        self.spin_days.setValue(int(s["window_days"]))
-        self.spin_depth.setValue(int(s["deck_depth"]))
-        try:
-            history = int(s.get("history_limit", HISTORY_LIMIT_DEFAULT))
-        except Exception:
-            history = HISTORY_LIMIT_DEFAULT
+        self.spin_days.setValue(s["window_days"])
+        self.spin_depth.setValue(s["deck_depth"])
         self.spin_history.setRange(1, HISTORY_LIMIT_MAX)
-        self.spin_history.setValue(max(1, min(HISTORY_LIMIT_MAX, history)))
-        self.chk_changes.setChecked(bool(s["only_changes"]))
-        self.chk_include.setChecked(bool(s["include_suspended"]))
-        self._apply_decks(decks, str(s.get("target_deck") or ""))
+        self.spin_history.setValue(s["history_limit"])
+        self.chk_changes.setChecked(s["only_changes"])
+        self.chk_include.setChecked(s["include_suspended"])
+        self._apply_decks(self._decks, s["target_deck"])
         for w in block:
             w.blockSignals(False)
         self.btn_retry.setVisible(False)
@@ -601,26 +656,30 @@ class FlattenDialog(QDialog):
         self.on_sim()
 
     def _apply_decks(self, decks, saved=""):
+        decks = decks if isinstance(decks, dict) else {}
         self.combo_deck.blockSignals(True)
         self.combo_deck.clear()
         self.combo_deck.addItem("全部牌组", "")
         target = saved
-        try:
-            depth = self.spin_depth.value()
-            for name in sorted(decks):
-                if deck_level(name) <= depth:
-                    self.combo_deck.addItem(
-                        "    " * (deck_level(name) - 1) + name.split("::")[-1], name)
-            if self._deck_id is not None:
-                for name, did in decks.items():
-                    if int(did) == int(self._deck_id):
-                        target = name
-                        break
-            # 深层牌组即使超出显示深度，也必须留在下拉里，否则选中项会被悄悄换掉
-            if target and self.combo_deck.findData(target) < 0:
-                self.combo_deck.addItem(target, target)
-        except Exception:
-            pass
+        depth = self.spin_depth.value()
+        for name in sorted(k for k in decks if isinstance(k, str)):
+            if deck_level(name) <= depth:
+                self.combo_deck.addItem(
+                    "    " * (deck_level(name) - 1) + name.split("::")[-1], name)
+        if self._deck_id is not None:
+            for name, did in decks.items():
+                if not isinstance(name, str):
+                    continue
+                try:
+                    match = int(did) == int(self._deck_id)
+                except (TypeError, ValueError):
+                    match = False
+                if match:
+                    target = name
+                    break
+        # 深层牌组即使超出显示深度，也必须留在下拉里，否则选中项会被悄悄换掉
+        if target and self.combo_deck.findData(target) < 0:
+            self.combo_deck.addItem(target, target)
         i = self.combo_deck.findData(target)
         if i >= 0:
             self.combo_deck.setCurrentIndex(i)
@@ -633,24 +692,29 @@ class FlattenDialog(QDialog):
             return HISTORY_LIMIT_DEFAULT
 
     def _apply_undo(self, logs):
+        self._logs = list(logs) if isinstance(logs, list) else []
         cur = self.combo_undo.currentText()
         self.combo_undo.clear()
         self.combo_undo.addItem("选择批次...")
-        for e in logs[-self._history_limit():]:
-            if not e.get("rolled_back"):
-                d = str(e.get("time", "")).split("T")[0]
-                self.combo_undo.addItem("%s (%s) | 移动 %d 张" %
-                                        (e.get("id", ""), d, len(e.get("moves", []))))
+        for e in self._logs[-self._history_limit():]:
+            if not isinstance(e, dict) or e.get("rolled_back"):
+                continue
+            d = str(e.get("time", "")).split("T")[0]
+            moves = e.get("moves", [])
+            count = len(moves) if isinstance(moves, list) else 0
+            self.combo_undo.addItem("%s (%s) | 移动 %d 张" %
+                                    (e.get("id", ""), d, count))
         i = self.combo_undo.findText(cur)
         if i > 0:
             self.combo_undo.setCurrentIndex(i)
 
     # ---------- 参数变化 ----------
-    def _changed(self):
+    def _changed(self, resim=True):
         # 只标记脏数据；真正写盘在防抖定时器里做，避免 SpinBox 连点产生多次写入。
         self._settings_dirty = True
         self._save_timer.stop(); self._save_timer.start(300)
-        self._sim_timer.stop(); self._sim_timer.start(300)
+        if resim:
+            self._sim_timer.stop(); self._sim_timer.start(300)
 
     def _save_settings_debounced(self):
         if not self._settings_dirty:
@@ -661,21 +725,43 @@ class FlattenDialog(QDialog):
         seq = self._save_seq
 
         def done(ok, err):
-            if not owner_alive(self):
+            # 过期写入的结果一律忽略，旧失败回调不能把新写入成功后的干净标记重新弄脏
+            if seq != self._save_seq or not owner_alive(self):
                 return
             if not ok:
                 # 写失败要恢复脏标记，关窗时才能同步重试，否则这次改动直接丢
                 self._settings_dirty = True
                 self._status("设置保存失败：%s" % err)
-            elif seq == self._save_seq:
+            else:
                 self._settings_dirty = False
 
         run_bg(lambda: save_json(F_SETTINGS, payload), done, owner=self)
 
+    def _on_history(self):
+        # 保留批次数改变后立即刷新撤销下拉，不等下次写入/回滚
+        self._apply_undo(self._logs)
+        self._changed(resim=False)
+
+    def _on_changes_toggle(self):
+        # 显示偏好也要持久化；只重绘表格，不必重新跑模拟
+        self._render_last()
+        self._changed(resim=False)
+
     def _on_depth(self):
         saved = self.combo_deck.currentData() or ""
-        run_bg(lambda: ac("deckNamesAndIds") or {},
-               lambda ok, v: self._apply_decks(v if ok else {}, saved),
+
+        def apply(ok, v):
+            if ok and isinstance(v, dict):
+                self._decks = v
+            # 查询期间用户可能改了选中项，以回调时的当前选择为准
+            try:
+                current = self.combo_deck.currentData() or saved
+            except Exception:
+                current = saved
+            # 查询失败保留上一次成功的牌组列表，不能把下拉清空
+            self._apply_decks(self._decks, current)
+
+        run_bg(lambda: ac("deckNamesAndIds") or {}, apply,
                channel=self._deck_channel, owner=self)
         self._changed()
 
@@ -727,14 +813,15 @@ class FlattenDialog(QDialog):
         self.table.setRowCount(0)
         only = self.chk_changes.isChecked()
         # 变化与否看实际卡片是否被移动，不能只看每日数量：数量相等时也可能按保留率对调。
-        # touched 记录真正受影响的日期（按新 due 反算窗口下标）。
+        # touched 同时记源日和目标日，否则卡片从 A 挪到 B 时 A 会被过滤掉。
         touched = set()
         plan_today = r.get("today")
         if plan_today is not None:
-            for _, _, new_due in r.get("moves", []):
-                idx = int(new_due) - int(plan_today) - int(r["start_r"])
-                if 0 <= idx < len(r["new_c"]):
-                    touched.add(idx)
+            for _, old_due, new_due in r.get("moves", []):
+                for due in (old_due, new_due):
+                    idx = int(due) - int(plan_today) - int(r["start_r"])
+                    if 0 <= idx < len(r["new_c"]):
+                        touched.add(idx)
         changed = len(r.get("moves", []))
         degraded = only and changed == 0
         if degraded:
@@ -751,8 +838,10 @@ class FlattenDialog(QDialog):
                 return
             i = self.table.rowCount(); self.table.insertRow(i)
             d = n - o
-            for col, text in enumerate(
-                    [label, str(o), str(n), ("+" if d > 0 else "") + str(d)]):
+            # 数量不变但确有卡片进出时，变化列标出「对调」，别只写 0
+            delta = "0（对调）" if d == 0 and idx in touched else (
+                ("+" if d > 0 else "") + str(d))
+            for col, text in enumerate([label, str(o), str(n), delta]):
                 self.table.setItem(i, col, QTableWidgetItem(text))
 
         for i, n in enumerate(r["new_c"]):
@@ -773,6 +862,10 @@ class FlattenDialog(QDialog):
         swapped = len([i for i in touched if r["old_c"][i] == r["new_c"][i]])
         if swapped:
             notes.append("%d 天数量不变但有卡片按保留率对调，已在表中列出。" % swapped)
+        if d.get("reviews_ok") is False:
+            notes.append("保留率读取失败，已按默认顺序排期；可重试连接后重新模拟。")
+        if d.get("state_ok") is False:
+            notes.append("暂停/埋藏状态探测失败，写入前无法核对该项变化。")
         if d["out_of_range"]:
             ids = d.get("out_ids") or []
             notes.append("越界 %d 张（查询后到期日变化或今天标定偏移）：%s%s" %
@@ -816,6 +909,7 @@ class FlattenDialog(QDialog):
             return
         moves = list(self._moves)
         plan_today = self._last.get("today") if self._last else None
+        snap = (self._last.get("snap") or {}) if self._last else {}
         if plan_today is None:
             QMessageBox.critical(self, "错误", "无法标定今天，请重新模拟后再应用。")
             return
@@ -831,19 +925,35 @@ class FlattenDialog(QDialog):
                 raise RuntimeError(
                     "Anki 日界已变化（方案基于 %s，当前 %s），请重新模拟后再应用。"
                     % (plan_today, now))
-            # 核对卡片快照：模拟后若被复习/改动，旧方案的基准已失效，拦截写入
+            # 核对卡片快照：模拟后若被复习/暂停/埋藏/删除，旧方案基准已失效，拦截写入
             ids = [int(c) for c, _, _ in moves]
-            current = {}
+            current, blocked_now = {}, set()
             for part in chunks(ids, CHUNK_SIZE):
                 for info in (ac("cardsInfo", cards=part) or []):
+                    cid = int(info["cardId"])
                     if "due" in info:
-                        current[int(info["cardId"])] = int(info["due"])
+                        current[cid] = int(info["due"])
+                    try:
+                        if int(info.get("queue") or 0) < 0:
+                            blocked_now.add(cid)
+                    except (TypeError, ValueError):
+                        pass
+            for q in ("is:suspended", "is:buried"):
+                try:
+                    blocked_now |= set(find(q))
+                except Exception:
+                    pass
             stale = [c for c, old, _ in moves if c in current and current[c] != int(old)]
             missing = [c for c in ids if c not in current]
-            if stale or missing:
+            state_changed = []
+            for c, _, _ in moves:
+                old_state = snap.get(c) or snap.get(str(c)) or {}
+                if bool(old_state.get("blocked")) != (c in blocked_now):
+                    state_changed.append(c)
+            if stale or missing or state_changed:
                 raise RuntimeError(
-                    "有 %d 张卡到期日已变化、%d 张卡已不存在，请重新模拟后再应用。"
-                    % (len(stale), len(missing)))
+                    "有 %d 张卡到期日已变化、%d 张卡已不存在、%d 张卡暂停/埋藏状态已变化，"
+                    "请重新模拟后再应用。" % (len(stale), len(missing), len(state_changed)))
             return write_due([(c, n) for c, _, n in moves], now)
 
         self._set_enabled(False)
@@ -867,10 +977,15 @@ class FlattenDialog(QDialog):
         def load_and_rollback():
             logs = load_json(F_LOG, [])
             for e in logs:
+                if not isinstance(e, dict):
+                    continue
                 if e.get("id") == bid and not e.get("rolled_back"):
                     moves = e.get("moves", [])
-                    if not moves:
+                    if not isinstance(moves, list) or not moves:
                         return logs, None, [], [], None
+                    if not all(isinstance(m, (list, tuple)) and len(m) >= 2
+                               for m in moves):
+                        raise RuntimeError("该批次记录损坏，无法安全回滚。")
                     # 回滚可能发生在隔天，必须按「当前今天」重新标定，
                     # 才能把日志里的绝对 due 正确换算成 setDueDate 的相对天数
                     today = today_hint if today_hint is not None else calibrate_today(anchor_hint)
@@ -990,7 +1105,11 @@ class FlattenDialog(QDialog):
 
     def closeEvent(self, event):
         self._closed = True
-        _channels.pop(self._channel, None)
+        # 所有本窗口发起的异步任务都作废，避免回调打到已删除的 Qt 对象
+        for key in (getattr(self, "_channel", None), getattr(self, "_deck_channel", None),
+                    getattr(self, "_init_channel", None)):
+            if key:
+                _channels.pop(key, None)
         for timer in (getattr(self, "_sim_timer", None), getattr(self, "_save_timer", None)):
             if timer is not None:
                 try:
