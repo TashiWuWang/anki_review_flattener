@@ -1,7 +1,7 @@
 {
   "package": "anki_review_flattener",
   "name": "复习量展平器",
-  "mod": 1796511923,
+  "mod": 1796513012,
   "human_version": "2.0.0",
   "description": "按保留率双向展平未来N天的复习卡，使每日复习量相对稳定。支持模拟预览、每日明细与多级回滚。"
 }

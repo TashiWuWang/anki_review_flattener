@@ -44,6 +44,9 @@ Anki 插件：按 FSRS 保留率把未来 N 天的复习卡双向展平（削峰
 ## 实现说明
 
 - 起点判定用 `is:review prop:due<=0` 查询目标牌组（含逾期）。Anki 复习完的卡 due 会移到未来，因此查到的就是今天尚未完成的任务；为 0 则窗口从明天开始。
+- 表头日期按 Anki 自己的日界设置（`sched.day_cutoff`）锚定，非午夜日界也不会差一天；读不到时回退到 due 探测。
+- 写入前重新核对方案里每张卡的到期日，模拟后被复习或删除的卡会拦截写入，要求重新模拟。
+- 回调异常统一弹窗提示，不再裸抛到 Anki 控制台；越界卡会列出 card id 便于排查。
 - 写入走 Anki 原生调度命令 `setDueDate`。Anki 26+ / 新版 AnkiConnect 把 `due` 等列为 protected state，直接写字段会被拒绝。
 - FSRS 开启时 Anki 会同步调整间隔（`elapsed + days`），这是官方行为；后续调度依据 `memory_state`，记忆状态不受影响。
 - 保留率计算：`R = (1 + FACTOR * t / S) ^ DECAY`，其中 `DECAY = -0.5`、`FACTOR = 19/81`。

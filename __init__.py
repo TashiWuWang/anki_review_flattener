@@ -110,7 +110,14 @@ def run_bg(fn, on_done=None, channel=None, owner=None):
         if on_done:
             if owner is not None and not owner_alive(owner):
                 return
-            on_done(ok, val)
+            # 回调异常不再裸抛到 Anki 控制台，统一弹窗提示
+            try:
+                on_done(ok, val)
+            except Exception as e:
+                try:
+                    QMessageBox.critical(mw, "复习量展平器", "界面回调异常：%s" % e)
+                except Exception:
+                    pass
     QTimer.singleShot(POLL_MS, poll)
 
 
@@ -251,35 +258,57 @@ def quotas(total, days):
 
 
 # ==================== 收集 + 双向展平 ====================
+def anki_day_info():
+    """
+    主线程读 Anki 自己的日界设置，返回 (today, 今天对应的本地日期)。
+    day_cutoff 是按用户配置的「新一天开始时间」算出的当天起点时间戳，
+    转成 date 即 Anki 意义上的今天，表头日期据此锚定，跨日界也不会偏一天。
+    读不到时返回 (None, None)，由 calibrate_today 回退。
+    """
+    try:
+        sched = mw.col.sched
+        today = int(sched.today)
+        cutoff = int(sched.day_cutoff)
+        return today, datetime.fromtimestamp(cutoff).date()
+    except Exception:
+        return None, None
+
+
 def calibrate_today():
     """
-    标定"今天"的绝对天数序号（cardsInfo.due 与之一致）。
-    一次 multi 批量探测 prop:due=r（r 含负数=逾期），找到第一张卡后用 due-r 反推。
-    不带牌组限定，避免因目标牌组今天恰好没卡而标定失败。
+    回退标定：探测 prop:due=r，用 due-r 反推今天的绝对天数。
+    范围先近后远，覆盖假期/长期不复习导致近期无卡的情况。
+    必须在后台线程调用（内部走 AnkiConnect）。
     """
     global _ANCHOR_DATE, _ANCHOR_DAY
-    rs = [0]
-    for k in range(1, 11):
-        rs += [k, -k]
-    actions = [{"action": "findCards", "version": 6,
-                "params": {"query": "is:review prop:due=%d" % r}} for r in rs]
-    replies = ac("multi", actions=actions) or []
-    for r, rep in zip(rs, replies):
-        if not isinstance(rep, dict) or rep.get("error"):
+    tiers = [[0] + [k for k in range(-10, 11) if k],
+             [k for k in range(-365, 366) if k and abs(k) > 10]]
+    for rs in tiers:
+        actions = [{"action": "findCards", "version": 6,
+                    "params": {"query": "is:review prop:due=%d" % r}} for r in rs]
+        try:
+            replies = ac("multi", actions=actions) or []
+        except Exception:
             continue
-        got = rep.get("result") or []
-        if not got:
-            continue
-        pi = ac("cardsInfo", cards=[int(got[0])])
-        if pi and "due" in pi[0]:
-            today = int(pi[0]["due"]) - r
-            _ANCHOR_DATE = datetime.now().date()
-            _ANCHOR_DAY = today
-            return today
+        for r, rep in zip(rs, replies):
+            if not isinstance(rep, dict) or rep.get("error"):
+                continue
+            got = rep.get("result") or []
+            if not got:
+                continue
+            try:
+                pi = ac("cardsInfo", cards=[int(got[0])])
+            except Exception:
+                continue
+            if pi and "due" in pi[0]:
+                today = int(pi[0]["due"]) - r
+                _ANCHOR_DATE = datetime.now().date()
+                _ANCHOR_DAY = today
+                return today
     return None
 
 
-def compute_plan(root, days, include_suspended=False):
+def compute_plan(root, days, include_suspended=False, today=None, anchor_date=None):
     clause = (' deck:"%s"' % root.replace('"', '\\"')) if root else ""
     if not include_suspended:
         clause += " -is:suspended -is:buried"
@@ -292,7 +321,7 @@ def compute_plan(root, days, include_suspended=False):
     day_rs = [start_r + i for i in range(days)]
 
     diag = {"query": "", "found": 0, "overdue": 0,
-            "in_window": 0, "out_of_range": 0, "today": None,
+            "in_window": 0, "out_of_range": 0, "out_ids": [], "today": None,
             "pending_today": pending_today}
 
     # 一次范围查询把「逾期(负数) + 今天 + 窗口内未来」全部拿回。
@@ -305,8 +334,9 @@ def compute_plan(root, days, include_suspended=False):
 
     empty = {"moves": [], "old_c": [0] * days, "new_c": [0] * days,
              "overdue": 0, "total": 0, "start_r": start_r,
-             "today": None, "diag": diag}
+             "today": today, "anchor_date": anchor_date, "diag": diag}
     if not ids:
+        diag["today"] = today
         return empty
 
     infos = {}
@@ -321,7 +351,8 @@ def compute_plan(root, days, include_suspended=False):
     except Exception:
         reviews = {}
 
-    today = calibrate_today()
+    if today is None:
+        today = calibrate_today()
     if today is None:
         raise RuntimeError("无法标定今天：集合中没有任何可定位的复习卡。")
     diag["today"] = today
@@ -335,6 +366,7 @@ def compute_plan(root, days, include_suspended=False):
         r_old = due - today
         if r_old > end_r:                 # 理论上查询已排除；出现即说明 today 标定偏了
             diag["out_of_range"] += 1
+            diag["out_ids"].append(cid)
             continue
         rev = reviews.get(str(cid)) or reviews.get(cid) or []
         cards.append({"id": cid, "due": due,
@@ -366,7 +398,35 @@ def compute_plan(root, days, include_suspended=False):
 
     return {"moves": moves, "old_c": old_c, "new_c": target,
             "overdue": overdue, "total": len(cards), "start_r": start_r,
-            "today": today, "diag": diag}
+            "today": today, "anchor_date": anchor_date, "diag": diag}
+
+
+# ==================== 通知行自动换行 ====================
+class _WrapDelegate(QStyledItemDelegate):
+    """表格单元格没有 setWordWrap；用 delegate 绘制可换行文本并按内容调整行高。"""
+
+    def _doc(self, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        doc = QTextDocument()
+        doc.setPlainText(opt.text)
+        doc.setTextWidth(max(40, option.rect.width() - 4))
+        return opt, doc
+
+    def paint(self, painter, option, index):
+        opt, doc = self._doc(option, index)
+        text = opt.text
+        opt.text = ""
+        QApplication.style().drawControl(QStyle.ControlElement.CE_ItemViewItem,
+                                         opt, painter)
+        painter.save()
+        painter.translate(option.rect.topLeft())
+        doc.drawContents(painter)
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        _, doc = self._doc(option, index)
+        return QSize(option.rect.width(), int(doc.size().height()) + 6)
 
 
 # ==================== 对话框 ====================
@@ -419,6 +479,7 @@ class FlattenDialog(QDialog):
         lay.addLayout(row)
 
         self.table = QTableWidget(0, 4)
+        self._wrap_delegate = _WrapDelegate(self.table)
         self.table.setHorizontalHeaderLabels(["日期", "展平前", "展平后", "变化"])
         try:
             self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -560,7 +621,12 @@ class FlattenDialog(QDialog):
             return
         self._settings_dirty = False
         payload = self._snapshot()  # 必须在主线程取值，worker 不碰 Qt 对象
-        run_bg(lambda: save_json(F_SETTINGS, payload))
+
+        def done(ok, err):
+            if not ok and owner_alive(self):
+                self._status("设置保存失败：%s" % err)
+
+        run_bg(lambda: save_json(F_SETTINGS, payload), done, owner=self)
 
     def _on_depth(self):
         saved = self.combo_deck.currentData() or ""
@@ -581,8 +647,10 @@ class FlattenDialog(QDialog):
         root = self.combo_deck.currentData() or ""
         days = self.spin_days.value()
         include = self.chk_include.isChecked()
+        # 主线程读 Anki 日界，避免后台线程碰 mw.col
+        today, anchor_date = anki_day_info()
         self._status("正在计算…")
-        run_bg(lambda: compute_plan(root, days, include),
+        run_bg(lambda: compute_plan(root, days, include, today, anchor_date),
                self._on_plan, channel=self._channel, owner=self)
 
     def _on_plan(self, ok, r):
@@ -604,6 +672,12 @@ class FlattenDialog(QDialog):
             self._render(self._last)
 
     def _render(self, r):
+        # 清掉上一帧通知行的委托，避免按行索引复用后污染普通数据行
+        for i in range(self.table.rowCount()):
+            try:
+                self.table.setItemDelegateForRow(i, None)
+            except Exception:
+                pass
         self.table.clearSpans()
         self.table.setRowCount(0)
         only = self.chk_changes.isChecked()
@@ -615,8 +689,9 @@ class FlattenDialog(QDialog):
         degraded = only and changed == 0
         if degraded:
             only = False
-        if _ANCHOR_DATE is not None and _ANCHOR_DAY is not None and r.get("today") is not None:
-            # 用标定 today 时的本地日期做锚点，避免 Anki 日界线不是午夜时表头差一天
+        if r.get("anchor_date") is not None:
+            base = r["anchor_date"]
+        elif _ANCHOR_DATE is not None and _ANCHOR_DAY is not None and r.get("today") is not None:
             base = _ANCHOR_DATE + timedelta(days=int(r["today"]) - _ANCHOR_DAY)
         else:
             base = datetime.now().date()
@@ -646,7 +721,10 @@ class FlattenDialog(QDialog):
         if degraded:
             notes.append("各日已均衡，无变化；已显示全部日期，仍可再次模拟。")
         if d["out_of_range"]:
-            notes.append("越界 %d 张（今天标定可能偏移，请反馈状态栏）" % d["out_of_range"])
+            ids = d.get("out_ids") or []
+            notes.append("越界 %d 张（今天标定可能偏移）：%s%s" %
+                         (d["out_of_range"], ",".join(str(i) for i in ids[:8]),
+                          "…" if len(ids) > 8 else ""))
         if d["found"] == 0:
             notes.append("查询为空：%s" % d["query"])
         if d["found"] != r["total"]:
@@ -661,6 +739,7 @@ class FlattenDialog(QDialog):
             item = QTableWidgetItem(text)
             item.setToolTip(text)
             self.table.setItem(row, 0, item)
+            self.table.setItemDelegateForRow(row, self._wrap_delegate)
             self.table.resizeRowToContents(row)
 
     # ---------- 应用 / 回滚（写卡期间禁用按钮，主线程不阻塞） ----------
@@ -680,17 +759,32 @@ class FlattenDialog(QDialog):
         if plan_today is None:
             QMessageBox.critical(self, "错误", "无法标定今天，请重新模拟后再应用。")
             return
+        # 主线程读当前 Anki 日界（后台不能碰 mw.col），读不到再让后台回退探测
+        now_hint, _ = anki_day_info()
 
         def apply_moves():
             # 写入前重新标定：窗口开着跨过 Anki 日界时，旧方案的相对天数会整体错一天
-            now = calibrate_today()
+            now = now_hint if now_hint is not None else calibrate_today()
             if now is None:
                 raise RuntimeError("无法标定今天，请重新模拟后再应用。")
-            if now != int(plan_today):
+            if int(now) != int(plan_today):
                 raise RuntimeError(
                     "Anki 日界已变化（方案基于 %s，当前 %s），请重新模拟后再应用。"
                     % (plan_today, now))
-            return write_due([(c, n) for c, o, n in moves], now)
+            # 核对卡片快照：模拟后若被复习/改动，旧方案的基准已失效，拦截写入
+            ids = [int(c) for c, _, _ in moves]
+            current = {}
+            for part in chunks(ids, CHUNK_SIZE):
+                for info in (ac("cardsInfo", cards=part) or []):
+                    if "due" in info:
+                        current[int(info["cardId"])] = int(info["due"])
+            stale = [c for c, old, _ in moves if c in current and current[c] != int(old)]
+            missing = [c for c in ids if c not in current]
+            if stale or missing:
+                raise RuntimeError(
+                    "有 %d 张卡到期日已变化、%d 张卡已不存在，请重新模拟后再应用。"
+                    % (len(stale), len(missing)))
+            return write_due([(c, n) for c, _, n in moves], now)
 
         self._set_enabled(False)
         self._status("正在写入 %d 张卡…" % len(moves))
@@ -701,6 +795,7 @@ class FlattenDialog(QDialog):
         if self.combo_undo.currentIndex() <= 0:
             return
         bid = self.combo_undo.currentText().split(" ")[0]
+        today_hint, _ = anki_day_info()
 
         def load_and_rollback():
             logs = load_json(F_LOG, [])
@@ -711,7 +806,7 @@ class FlattenDialog(QDialog):
                         return logs, None, [], [], None
                     # 回滚可能发生在隔天，必须按「当前今天」重新标定，
                     # 才能把日志里的绝对 due 正确换算成 setDueDate 的相对天数
-                    today = calibrate_today()
+                    today = today_hint if today_hint is not None else calibrate_today()
                     if today is None:
                         raise RuntimeError("回滚时无法标定今天。")
                     failed, warnings, last_err = write_due(
@@ -838,11 +933,14 @@ class FlattenDialog(QDialog):
                     timer.stop()
                 except Exception:
                     pass
-        # 只有用户真的改过参数才保存；关闭时不再无条件覆盖外部写入的设置
+        # 只有用户真的改过参数才保存；关闭时同步写盘，避免进程退出丢掉后台任务
         if self._settings_dirty:
             self._settings_dirty = False
             payload = self._snapshot()
-            run_bg(lambda: save_json(F_SETTINGS, payload))
+            try:
+                save_json(F_SETTINGS, payload)
+            except Exception:
+                pass
         super().closeEvent(event)
 
 
