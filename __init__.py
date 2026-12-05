@@ -1,0 +1,669 @@
+# -*- coding: utf-8 -*-
+"""
+复习量展平器 —— 双向展平（削峰 + 填谷）
+
+【为什么这版把所有 Anki-Connect 调用都放进后台线程】
+Anki-Connect 与本插件跑在同一个 Anki 进程里。若在 Qt 主线程里同步 urlopen：
+  - 主线程被阻塞，界面必然冻结；
+  - 若 server 处理 action 需要主线程配合，就形成互等（主线程等 HTTP，HTTP 等主线程）。
+窗口一打开要发十几次请求，累积起来就是"直接无响应"。
+因此：所有 ac() 一律经 run_bg() 在后台线程发起，主线程只做 QTimer 轮询 + UI 更新，
+worker 线程绝不碰任何 Qt 对象。
+
+读：findCards / cardsInfo / getReviewsOfCards / deckNamesAndIds / retrieveMediaFile
+写：setDueDate（Anki 原生调度命令，按天分组批量）
+存储：storeMediaFile（设置与回滚日志）
+
+【为什么写卡用 setDueDate】
+Anki 26 + 新版 AnkiConnect 把 due/ivl/memory_state 列为 protected state，
+setSpecificValueOfCard 写 due 会返回
+  "Use native scheduling commands for protected state."
+必须走原生调度命令。FSRS 开启时 Anki 会顺带把 interval 调整为 elapsed+days，
+这是官方行为且 FSRS 后续调度不依赖当前 interval，无法绕过也不影响记忆状态。
+"""
+import base64
+import json
+import queue
+import threading
+import time
+import urllib.request
+from datetime import datetime, timedelta
+
+from aqt import mw
+from aqt.qt import *
+from anki.hooks import addHook
+
+ADDON = "anki_review_flattener"
+AC_PORT = 8765
+F_SETTINGS = "_review_flattener_settings.json"
+F_LOG = "_review_flattener_log.json"
+POLL_MS = 20
+
+DEFAULTS = {"window_days": 7, "deck_depth": 1, "target_deck": "",
+            "skip_today": True, "dry_run": True, "only_changes": True}
+
+_seq = 0
+_channels = {}
+
+
+# ==================== 后台调用（核心修复） ====================
+def run_bg(fn, on_done=None, channel=None):
+    """
+    后台线程执行 fn()（内部可以任意同步调用 ac），结果由主线程的 QTimer 轮询取回。
+    channel 相同的任务，只交付最后一次的结果，避免参数连改时旧结果覆盖新结果。
+    """
+    global _seq
+    q = queue.Queue()
+    ticket = None
+    if channel:
+        _seq += 1
+        ticket = _seq
+        _channels[channel] = ticket
+
+    def worker():
+        try:
+            q.put((True, fn()))
+        except Exception as e:
+            q.put((False, e))
+    threading.Thread(target=worker, daemon=True).start()
+
+    def poll():
+        try:
+            ok, val = q.get_nowait()
+        except queue.Empty:
+            QTimer.singleShot(POLL_MS, poll)
+            return
+        if channel and _channels.get(channel) != ticket:
+            return
+        if on_done:
+            on_done(ok, val)
+    QTimer.singleShot(POLL_MS, poll)
+
+
+# ==================== Anki-Connect ====================
+def ac(action, **params):
+    body = json.dumps({"action": action, "params": params, "version": 6}).encode("utf-8")
+    req = urllib.request.Request(
+        "http://127.0.0.1:%d" % AC_PORT, body, {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if data.get("error"):
+        raise RuntimeError(str(data["error"]))
+    return data.get("result")
+
+
+def multi(actions):
+    """multi 的子错误是隔离的：外层 error 恒为 null，必须逐条检查子响应。"""
+    replies = ac("multi", actions=[dict(a, version=6) for a in actions]) or []
+    return sum(1 for r in replies if isinstance(r, dict) and r.get("error"))
+
+
+def load_json(filename, default):
+    try:
+        raw = ac("retrieveMediaFile", filename=filename)
+        if isinstance(raw, str) and raw:
+            obj = json.loads(base64.b64decode(raw).decode("utf-8"))
+            if isinstance(obj, type(default)):
+                return obj
+    except Exception:
+        pass
+    return default
+
+
+def save_json(filename, obj):
+    data = base64.b64encode(json.dumps(obj, ensure_ascii=False).encode("utf-8")).decode("ascii")
+    ac("storeMediaFile", filename=filename, data=data)
+
+
+def find(query):
+    return [int(x) for x in (ac("findCards", query=query) or [])]
+
+
+# ==================== 写卡：AnkiConnect 原生 setDueDate ====================
+def write_due(pairs, today, cancel=None):
+    """
+    pairs: [(cardId, 绝对 due)]；按「相对今天的天数」分组，调用 AnkiConnect
+    原生调度命令 setDueDate（一次可带一批同天到期的卡）。
+
+    【为什么不用 setSpecificValueOfCard 写 due】
+    Anki 26 + 新版 AnkiConnect 把 due/ivl/memory_state 列为 protected state，
+    直接写会返回 "Use native scheduling commands for protected state."，
+    必须走 setDueDate 这类原生调度命令。
+
+    【必须知道的副作用】
+    setDueDate 是 Anki 的原生「设置到期日」。FSRS 开启时，Anki 会把 interval
+    调整为 elapsed + days。这是 Anki 自身行为，无法通过 API 绕过；但 FSRS
+    后续调度依据的是 memory_state，不使用当前 interval，因此记忆状态不受影响。
+    """
+    if not pairs:
+        return 0
+    buckets = {}
+    for cid, due in pairs:
+        r = int(due) - int(today)
+        buckets.setdefault(r, []).append(int(cid))
+
+    errors, last_err = 0, None
+    for r, cids in sorted(buckets.items()):
+        if cancel is not None and cancel.is_set():
+            break
+        # 负数天数（回滚到逾期）部分版本不接受；失败时退到 0（今天到期）
+        candidates = [str(r)] if r >= 0 else [str(r), "0"]
+        ok = False
+        for days_str in candidates:
+            try:
+                ac("setDueDate", cards=cids, days=days_str)
+                ok = True
+                break
+            except Exception as e:
+                last_err = e
+        if not ok:
+            # 老版 AnkiConnect 若没有 setDueDate，再尝试直接写字段
+            try:
+                actions = [{"action": "setSpecificValueOfCard", "version": 6,
+                            "params": {"card": cid, "keys": ["due"],
+                                       "newValues": [str(int(today) + r)],
+                                       "warning_check": True}} for cid in cids]
+                ok = (multi(actions) == 0)
+            except Exception as e:
+                last_err = e
+        if not ok:
+            errors += len(cids)
+    if errors == sum(len(v) for v in buckets.values()) and last_err:
+        raise RuntimeError("setDueDate 写入失败（%d 张）：%s" % (errors, last_err))
+    return errors
+
+
+# ==================== 保留率 / 范围 / 配额 ====================
+def retrievability(interval, reviews, r_old):
+    """FSRS: R=(1+FACTOR*t/S)^DECAY，DECAY=-0.5，FACTOR=19/81。"""
+    try:
+        S = float(interval or 0)
+        if S <= 0:
+            return 2.0
+        t = 0.0
+        if reviews:
+            last = max(reviews, key=lambda x: float(x.get("id") or 0))
+            ts = float(last.get("id") or 0)
+            if ts > 0:
+                t = max(0.0, (time.time() * 1000.0 - ts) / 86400000.0)
+        if t <= 0:
+            t = max(0.0, S - float(r_old))
+        base = 1.0 + (19.0 / 81.0) * t / S
+        if base <= 0:
+            return 2.0
+        R = base ** (-0.5)
+        if isinstance(R, complex) or R != R or R < 0 or R > 1.0001:
+            return 2.0
+        return float(R)
+    except Exception:
+        return 2.0
+
+
+def deck_level(name):
+    return name.count("::") + 1
+
+
+def quotas(total, days):
+    if total <= 0 or days <= 0:
+        return [0] * max(0, days)
+    base, rem = divmod(total, days)
+    return [base + (1 if i < rem else 0) for i in range(days)]
+
+
+# ==================== 收集 + 双向展平 ====================
+def calibrate_today():
+    """
+    标定"今天"的绝对天数序号（cardsInfo.due 与之一致）。
+    一次 multi 批量探测 prop:due=r（r 含负数=逾期），找到第一张卡后用 due-r 反推。
+    不带牌组限定，避免因目标牌组今天恰好没卡而标定失败。
+    """
+    rs = [0]
+    for k in range(1, 11):
+        rs += [k, -k]
+    actions = [{"action": "findCards", "version": 6,
+                "params": {"query": "is:review prop:due=%d" % r}} for r in rs]
+    replies = ac("multi", actions=actions) or []
+    for r, rep in zip(rs, replies):
+        if not isinstance(rep, dict) or rep.get("error"):
+            continue
+        got = rep.get("result") or []
+        if not got:
+            continue
+        pi = ac("cardsInfo", cards=[int(got[0])])
+        if pi and "due" in pi[0]:
+            return int(pi[0]["due"]) - r
+    return None
+
+
+def compute_plan(root, days, skip_today):
+    start_r = 1 if skip_today else 0
+    end_r = start_r + days - 1
+    day_rs = [start_r + i for i in range(days)]
+    clause = (' deck:"%s"' % root.replace('"', '\\"')) if root else ""
+
+    diag = {"query": "", "found": 0, "overdue": 0,
+            "in_window": 0, "out_of_range": 0, "today": None}
+
+    # 一次范围查询把「逾期(负数) + 今天 + 窗口内未来」全部拿回。
+    # deck:"A" 在 Anki 搜索里本来就匹配 A 及所有层级的子牌组，
+    # 查到多少就展平多少，不再按牌组层级二次丢弃。
+    query = "is:review prop:due<=%d%s" % (end_r, clause)
+    diag["query"] = query
+    ids = find(query)
+    diag["found"] = len(ids)
+
+    empty = {"moves": [], "old_c": [0] * days, "new_c": [0] * days,
+             "overdue": 0, "total": 0, "start_r": start_r,
+             "today": None, "diag": diag}
+    if not ids:
+        return empty
+
+    infos = {int(i["cardId"]): i for i in (ac("cardsInfo", cards=ids) or [])}
+    if not any("due" in i for i in infos.values()):
+        raise RuntimeError("cardsInfo 未返回 due 字段，请升级 Anki-Connect。")
+    try:
+        reviews = ac("getReviewsOfCards", cards=[str(i) for i in ids]) or {}
+    except Exception:
+        reviews = {}
+
+    today = calibrate_today()
+    if today is None:
+        raise RuntimeError("无法标定今天：集合中没有任何可定位的复习卡。")
+    diag["today"] = today
+
+    cards, old_c, overdue = [], [0] * days, 0
+    for cid in ids:
+        i = infos.get(cid)
+        if not i or "due" not in i:
+            continue
+        due = int(i["due"])
+        r_old = due - today
+        if r_old > end_r:                 # 理论上查询已排除；出现即说明 today 标定偏了
+            diag["out_of_range"] += 1
+            continue
+        rev = reviews.get(str(cid)) or reviews.get(cid) or []
+        cards.append({"id": cid, "due": due,
+                      "ivl": int(i.get("interval") or 0),
+                      "r_old": r_old,
+                      "R": retrievability(i.get("interval"), rev, r_old)})
+        if r_old < start_r:
+            overdue += 1
+        else:
+            old_c[r_old - start_r] += 1
+            diag["in_window"] += 1
+
+    diag["overdue"] = overdue
+    target = quotas(len(cards), days)
+    cards.sort(key=lambda c: (c["R"], -c["ivl"], c["due"]))
+    buckets = [[] for _ in range(days)]
+    left = list(target)
+    for c in cards:
+        for i in range(days):
+            if left[i] > 0:
+                buckets[i].append(c)
+                left[i] -= 1
+                break
+
+    moves = []
+    for i, bucket in enumerate(buckets):
+        new_due = today + day_rs[i]
+        moves.extend((c["id"], c["due"], new_due) for c in bucket if c["due"] != new_due)
+
+    return {"moves": moves, "old_c": old_c, "new_c": target,
+            "overdue": overdue, "total": len(cards), "start_r": start_r,
+            "today": today, "diag": diag}
+
+
+# ==================== 对话框 ====================
+class FlattenDialog(QDialog):
+    def __init__(self, parent, deck_id=None):
+        super().__init__(parent)
+        self.setWindowTitle("复习量展平器")
+        self.resize(560, 600)
+        self._deck_id = deck_id
+        self._moves, self._last = [], None
+        self._channel = "sim:%d" % id(self)
+        self._build_ui()
+        self._status("正在连接 Anki-Connect…")
+        self._set_enabled(False)
+        # 初始化三次读取合并成一次后台往返，避免连续阻塞
+        run_bg(self._load_all, self._on_init_data)
+
+    # ---------- UI ----------
+    def _build_ui(self):
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
+        form = QFormLayout()
+        self.spin_days = QSpinBox(); self.spin_days.setRange(1, 365)
+        self.spin_depth = QSpinBox(); self.spin_depth.setRange(1, 5)
+        self.combo_deck = QComboBox()
+        for label, w in [("窗口天数:", self.spin_days), ("牌组深度:", self.spin_depth),
+                         ("目标牌组:", self.combo_deck)]:
+            form.addRow(label, w)
+        lay.addLayout(form)
+
+        self.chk_skip = QCheckBox("跳过今天（从明天开始排）")
+        self.chk_dry = QCheckBox("干跑模式（仅模拟，不写入）")
+        self.chk_changes = QCheckBox("仅显示有变化的日期")
+        for w in (self.chk_skip, self.chk_dry, self.chk_changes):
+            lay.addWidget(w)
+
+        row = QHBoxLayout()
+        self.btn_sim = QPushButton("模拟展平")
+        self.btn_apply = QPushButton("应用此方案")
+        row.addWidget(self.btn_sim); row.addWidget(self.btn_apply)
+        lay.addLayout(row)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["日期", "展平前", "展平后", "变化"])
+        try:
+            self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        except Exception:
+            pass
+        lay.addWidget(self.table, 1)
+
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("撤销历史:"))
+        self.combo_undo = QComboBox(); self.combo_undo.setMinimumWidth(200)
+        self.btn_undo = QPushButton("回滚所选批次")
+        row2.addWidget(self.combo_undo, 1); row2.addWidget(self.btn_undo)
+        lay.addLayout(row2)
+
+        self.lbl_status = QLabel("就绪")
+        lay.addWidget(self.lbl_status)
+
+        self.btn_sim.clicked.connect(self.on_sim)
+        self.btn_apply.clicked.connect(self.on_apply)
+        self.btn_undo.clicked.connect(self.on_undo)
+        self.spin_days.valueChanged.connect(self._changed)
+        self.spin_depth.valueChanged.connect(self._on_depth)
+        self.combo_deck.currentIndexChanged.connect(self._changed)
+        self.chk_skip.stateChanged.connect(self._changed)
+        self.chk_changes.stateChanged.connect(self._render_last)
+
+        self._timer = QTimer(self); self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.on_sim)
+
+    def _status(self, text):
+        self.lbl_status.setText(text)
+
+    def _set_enabled(self, on):
+        for w in (self.btn_sim, self.btn_apply, self.btn_undo):
+            w.setEnabled(on)
+
+    # ---------- 初始化（后台一次拉齐） ----------
+    def _load_all(self):
+        return (load_json(F_SETTINGS, {}),
+                ac("deckNamesAndIds") or {},
+                load_json(F_LOG, []))
+
+    def _on_init_data(self, ok, data):
+        if not ok:
+            self._status("Anki-Connect 连接失败：%s" % data)
+            QMessageBox.critical(
+                self, "错误",
+                "无法连接 Anki-Connect：%s\n\n请确认插件已启用、端口为 %d。" % (data, AC_PORT))
+            return
+        settings, decks, logs = data
+        s = {**DEFAULTS, **settings}
+        block = [self.spin_days, self.spin_depth, self.combo_deck,
+                 self.chk_skip, self.chk_dry, self.chk_changes]
+        for w in block:
+            w.blockSignals(True)
+        self.spin_days.setValue(int(s["window_days"]))
+        self.spin_depth.setValue(int(s["deck_depth"]))
+        self.chk_skip.setChecked(bool(s["skip_today"]))
+        self.chk_dry.setChecked(bool(s["dry_run"]))
+        self.chk_changes.setChecked(bool(s["only_changes"]))
+        self._apply_decks(decks, str(s.get("target_deck") or ""))
+        for w in block:
+            w.blockSignals(False)
+        self._apply_undo(logs)
+        self._set_enabled(True)
+        self._status("就绪")
+        self.on_sim()
+
+    def _apply_decks(self, decks, saved=""):
+        self.combo_deck.blockSignals(True)
+        self.combo_deck.clear()
+        self.combo_deck.addItem("全部牌组", "")
+        target = saved
+        try:
+            depth = self.spin_depth.value()
+            for name in sorted(decks):
+                if deck_level(name) <= depth:
+                    self.combo_deck.addItem(
+                        "    " * (deck_level(name) - 1) + name.split("::")[-1], name)
+            if self._deck_id is not None:
+                for name, did in decks.items():
+                    if int(did) == int(self._deck_id):
+                        target = name
+                        break
+            # 深层牌组即使超出显示深度，也必须留在下拉里，否则选中项会被悄悄换掉
+            if target and self.combo_deck.findData(target) < 0:
+                self.combo_deck.addItem(target, target)
+        except Exception:
+            pass
+        i = self.combo_deck.findData(target)
+        if i >= 0:
+            self.combo_deck.setCurrentIndex(i)
+        self.combo_deck.blockSignals(False)
+
+    def _apply_undo(self, logs):
+        cur = self.combo_undo.currentText()
+        self.combo_undo.clear()
+        self.combo_undo.addItem("选择批次...")
+        for e in logs[-10:]:
+            if not e.get("rolled_back"):
+                d = str(e.get("time", "")).split("T")[0]
+                self.combo_undo.addItem("%s (%s) | 移动 %d 张" %
+                                        (e.get("id", ""), d, len(e.get("moves", []))))
+        i = self.combo_undo.findText(cur)
+        if i > 0:
+            self.combo_undo.setCurrentIndex(i)
+
+    # ---------- 参数变化 ----------
+    def _changed(self):
+        run_bg(lambda: save_json(F_SETTINGS, self._snapshot()))
+        self._timer.stop(); self._timer.start(300)
+
+    def _on_depth(self):
+        saved = self.combo_deck.currentData() or ""
+        run_bg(lambda: ac("deckNamesAndIds") or {},
+               lambda ok, v: self._apply_decks(v if ok else {}, saved))
+        self._changed()
+
+    def _snapshot(self):
+        return {"window_days": self.spin_days.value(),
+                "deck_depth": self.spin_depth.value(),
+                "target_deck": self.combo_deck.currentData() or "",
+                "skip_today": self.chk_skip.isChecked(),
+                "dry_run": self.chk_dry.isChecked(),
+                "only_changes": self.chk_changes.isChecked()}
+
+    # ---------- 模拟 ----------
+    def on_sim(self):
+        root = self.combo_deck.currentData() or ""
+        days = self.spin_days.value()
+        skip = self.chk_skip.isChecked()
+        self._status("正在计算…")
+        run_bg(lambda: compute_plan(root, days, skip),
+               self._on_plan, channel=self._channel)
+
+    def _on_plan(self, ok, r):
+        if not ok:
+            self._status("计算失败")
+            QMessageBox.critical(self, "错误", "Anki-Connect：%s" % r)
+            return
+        self._moves, self._last = r["moves"], r
+        self._render(r)
+        d = r["diag"]
+        self._status(
+            "查到 %d · 窗口内 %d · 积压 %d · 共 %d 张，待调整 %d"
+            % (d["found"], d["in_window"], d["overdue"],
+               r["total"], len(r["moves"])))
+
+    def _render_last(self):
+        if self._last:
+            self._render(self._last)
+
+    def _render(self, r):
+        self.table.setRowCount(0)
+        only, base = self.chk_changes.isChecked(), datetime.now().date()
+
+        def add(label, o, n):
+            if only and label != "合计" and o == n:
+                return
+            i = self.table.rowCount(); self.table.insertRow(i)
+            d = n - o
+            for col, text in enumerate(
+                    [label, str(o), str(n), ("+" if d > 0 else "") + str(d)]):
+                self.table.setItem(i, col, QTableWidgetItem(text))
+
+        for i, n in enumerate(r["new_c"]):
+            add((base + timedelta(days=r["start_r"] + i)).strftime("%m-%d"),
+                r["old_c"][i], n)
+        if r["overdue"]:
+            add("逾期/今日积压", r["overdue"], 0)
+        add("合计", sum(r["old_c"]) + r["overdue"], sum(r["new_c"]))
+
+        d = r["diag"]
+        notes = []
+        if d["out_of_range"]:
+            notes.append("越界 %d 张（今天标定可能偏移，请反馈状态栏）" % d["out_of_range"])
+        if d["found"] == 0:
+            notes.append("查询为空：%s" % d["query"])
+        if d["found"] != r["total"]:
+            notes.append("查到 %d 张，实际纳入 %d 张（部分卡缺少 due 字段）"
+                         % (d["found"], r["total"]))
+        if notes:
+            row = self.table.rowCount(); self.table.insertRow(row)
+            self.table.setItem(row, 0, QTableWidgetItem("｜".join(notes)))
+            for col in (1, 2, 3):
+                self.table.setItem(row, col, QTableWidgetItem(""))
+
+    # ---------- 应用 / 回滚（写卡期间禁用按钮，主线程不阻塞） ----------
+    def on_apply(self):
+        if not self._moves:
+            QMessageBox.information(self, "提示", "没有需要调整的卡片。"); return
+        if self.chk_dry.isChecked():
+            QMessageBox.information(self, "干跑模式",
+                "模拟移动 %d 张卡（未写入）。取消勾选后再点应用。" % len(self._moves)); return
+        if QMessageBox.question(
+                self, "确认",
+                "确定修改 %d 张卡的到期日吗？\n\n"
+                "写入走 Anki 原生「设置到期日」；FSRS 开启时 Anki 会自行同步调整卡片间隔，"
+                "这是官方行为。可在撤销历史里回滚。" % len(self._moves),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        moves = list(self._moves)
+        today = self._last.get("today") if self._last else None
+        if today is None:
+            QMessageBox.critical(self, "错误", "无法标定今天，请重新模拟后再应用。")
+            return
+        self._set_enabled(False)
+        self._status("正在写入 %d 张卡…" % len(moves))
+        run_bg(lambda: write_due([(c, n) for c, o, n in moves], today),
+               lambda ok, err: self._after_write(ok, err, moves, "应用"))
+
+    def on_undo(self):
+        if self.combo_undo.currentIndex() <= 0:
+            return
+        bid = self.combo_undo.currentText().split(" ")[0]
+
+        def load_and_rollback():
+            logs = load_json(F_LOG, [])
+            for e in logs:
+                if e.get("id") == bid and not e.get("rolled_back"):
+                    moves = e.get("moves", [])
+                    if not moves:
+                        return logs, None, 0
+                    # 回滚可能发生在隔天，必须按「当前今天」重新标定，
+                    # 才能把日志里的绝对 due 正确换算成 setDueDate 的相对天数
+                    today = calibrate_today()
+                    if today is None:
+                        raise RuntimeError("回滚时无法标定今天。")
+                    err = write_due([(m[0], m[1]) for m in moves], today)
+                    e["rolled_back"] = True
+                    return logs, moves, err
+            return logs, None, 0
+
+        self._set_enabled(False)
+        self._status("正在回滚…")
+        run_bg(load_and_rollback, self._after_rollback)
+
+    def _after_write(self, ok, err, moves, title):
+        if not ok:
+            self._set_enabled(True)
+            self._status("写入失败")
+            QMessageBox.critical(self, "错误", "写入失败：%s" % err)
+            return
+        # 日志写入也放后台，主线程绝不发起 ac()
+        entry = {"id": datetime.now().strftime("%Y%m%d_%H%M%S"),
+                 "time": datetime.now().isoformat(),
+                 "moves": [list(m) for m in moves], "rolled_back": False}
+
+        def save():
+            cur = load_json(F_LOG, [])
+            cur.append(entry)
+            save_json(F_LOG, cur[-10:])
+            return cur[-10:]
+
+        run_bg(save, self._refresh_undo)
+        self._set_enabled(True)
+        self._status("%s完成：%d 张成功%s" %
+                     (title, len(moves) - err, "，%d 张失败" % err if err else ""))
+        QMessageBox.information(self, "完成", "%s %d 张卡%s" %
+                                (title, len(moves) - err, "，%d 张失败" % err if err else ""))
+        self.on_sim()
+
+    def _after_rollback(self, ok, data):
+        logs, moves, err = data if ok else ([], None, 0)
+        if moves is None:
+            self._set_enabled(True)
+            self._status("就绪")
+            QMessageBox.information(self, "提示", "该批次没有记录或已回滚。")
+            return
+        run_bg(lambda: (save_json(F_LOG, logs[-10:]), logs[-10:])[1],
+               self._refresh_undo)
+        self._set_enabled(True)
+        self._status("回滚完成：%d 张成功%s" %
+                     (len(moves) - err, "，%d 张失败" % err if err else ""))
+        QMessageBox.information(self, "完成", "已回滚 %d 张卡%s" %
+                                (len(moves) - err, "，%d 张失败" % err if err else ""))
+        self.on_sim()
+
+    def _refresh_undo(self, ok, logs):
+        self._apply_undo(logs if ok else [])
+
+    def closeEvent(self, event):
+        run_bg(lambda: save_json(F_SETTINGS, self._snapshot()))
+        super().closeEvent(event)
+
+
+# ==================== 菜单 ====================
+def _open(parent=None, deck_id=None):
+    try:
+        FlattenDialog(parent or mw, deck_id).exec()
+    except Exception as e:
+        QMessageBox.critical(parent or mw, "复习量展平器", str(e))
+
+
+def _setup():
+    act = QAction("复习量展平器...", mw)
+    act.triggered.connect(lambda: _open(mw))
+    mw.form.menuTools.addAction(act)
+    try:
+        from aqt import gui_hooks
+        def _deck_menu(menu, did):
+            a = QAction("展平本牌组...", menu)
+            a.triggered.connect(lambda: _open(mw, did))
+            menu.addAction(a)
+        gui_hooks.deck_browser_will_show_options_menu.append(_deck_menu)
+    except Exception:
+        pass
+
+
+addHook("profileLoaded", _setup)
