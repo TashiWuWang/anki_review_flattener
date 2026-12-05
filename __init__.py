@@ -37,6 +37,7 @@ ADDON = "anki_review_flattener"
 AC_PORT = 8765          # 由 config.json 覆盖，见 _setup()
 CHUNK_SIZE = 200        # 大牌组分批读取，避免单次请求过大
 REQUEST_TIMEOUT = 15    # 单次 Anki-Connect 请求超时（秒），由 config.json 覆盖
+CLOSE_SAVE_TIMEOUT = 2  # 关窗时保存设置的独立短超时，避免卡住 15 秒才关窗
 HISTORY_LIMIT_DEFAULT = 10
 HISTORY_LIMIT_MAX = 100
 F_SETTINGS = "_review_flattener_settings.json"
@@ -122,11 +123,12 @@ def run_bg(fn, on_done=None, channel=None, owner=None):
 
 
 # ==================== Anki-Connect ====================
-def ac(action, **params):
+def ac(action, *, timeout=None, **params):
+    """timeout 单独传，不混进 AnkiConnect 的 params。"""
     body = json.dumps({"action": action, "params": params, "version": 6}).encode("utf-8")
     req = urllib.request.Request(
         "http://127.0.0.1:%d" % AC_PORT, body, {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+    with urllib.request.urlopen(req, timeout=timeout if timeout is not None else REQUEST_TIMEOUT) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     if data.get("error"):
         raise RuntimeError(str(data["error"]))
@@ -145,9 +147,9 @@ def load_json(filename, default):
     return default
 
 
-def save_json(filename, obj):
+def save_json(filename, obj, *, timeout=None):
     data = base64.b64encode(json.dumps(obj, ensure_ascii=False).encode("utf-8")).decode("ascii")
-    ac("storeMediaFile", filename=filename, data=data)
+    ac("storeMediaFile", filename=filename, data=data, timeout=timeout)
 
 
 def find(query):
@@ -263,21 +265,36 @@ def anki_day_info():
     主线程读 Anki 自己的日界设置，返回 (today, 今天对应的本地日期)。
     day_cutoff 是按用户配置的「新一天开始时间」算出的当天起点时间戳，
     转成 date 即 Anki 意义上的今天，表头日期据此锚定，跨日界也不会偏一天。
-    读不到时返回 (None, None)，由 calibrate_today 回退。
+    两次读取独立 try：某版本缺 day_cutoff 时，仍要把 today 交出去，
+    避免整个回退到后台 due 探测。读不到分别返回 None。
     """
+    today, anchor = None, None
     try:
-        sched = mw.col.sched
-        today = int(sched.today)
-        cutoff = int(sched.day_cutoff)
-        return today, datetime.fromtimestamp(cutoff).date()
+        today = int(mw.col.sched.today)
     except Exception:
-        return None, None
+        pass
+    try:
+        cutoff = int(mw.col.sched.day_cutoff)
+        anchor = datetime.fromtimestamp(cutoff).date()
+    except Exception:
+        pass
+    return today, anchor
 
 
-def calibrate_today():
+def effective_anchor(today, anchor=None):
+    """优先用主线程日界日期；否则复用同一天的探测锚点，都不再用本地日期猜。"""
+    if anchor is not None:
+        return anchor
+    if today is not None and _ANCHOR_DAY == int(today):
+        return _ANCHOR_DATE
+    return None
+
+
+def calibrate_today(anchor_date=None):
     """
     回退标定：探测 prop:due=r，用 due-r 反推今天的绝对天数。
     范围先近后远，覆盖假期/长期不复习导致近期无卡的情况。
+    anchor_date 来自主线程日界；没有时只能用本地日期兜底。
     必须在后台线程调用（内部走 AnkiConnect）。
     """
     global _ANCHOR_DATE, _ANCHOR_DAY
@@ -302,7 +319,7 @@ def calibrate_today():
                 continue
             if pi and "due" in pi[0]:
                 today = int(pi[0]["due"]) - r
-                _ANCHOR_DATE = datetime.now().date()
+                _ANCHOR_DATE = anchor_date if anchor_date is not None else datetime.now().date()
                 _ANCHOR_DAY = today
                 return today
     return None
@@ -331,6 +348,7 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
     diag["query"] = query
     ids = find(query)
     diag["found"] = len(ids)
+    anchor_date = effective_anchor(today, anchor_date)
 
     empty = {"moves": [], "old_c": [0] * days, "new_c": [0] * days,
              "overdue": 0, "total": 0, "start_r": start_r,
@@ -352,7 +370,8 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
         reviews = {}
 
     if today is None:
-        today = calibrate_today()
+        today = calibrate_today(anchor_date)
+        anchor_date = effective_anchor(today, anchor_date)
     if today is None:
         raise RuntimeError("无法标定今天：集合中没有任何可定位的复习卡。")
     diag["today"] = today
@@ -420,7 +439,8 @@ class _WrapDelegate(QStyledItemDelegate):
         QApplication.style().drawControl(QStyle.ControlElement.CE_ItemViewItem,
                                          opt, painter)
         painter.save()
-        painter.translate(option.rect.topLeft())
+        # 左边留 2px、顶部留 1px，避免文字贴边
+        painter.translate(option.rect.topLeft() + QPoint(2, 1))
         doc.drawContents(painter)
         painter.restore()
 
@@ -552,6 +572,7 @@ class FlattenDialog(QDialog):
             history = int(s.get("history_limit", HISTORY_LIMIT_DEFAULT))
         except Exception:
             history = HISTORY_LIMIT_DEFAULT
+        self.spin_history.setRange(1, HISTORY_LIMIT_MAX)
         self.spin_history.setValue(max(1, min(HISTORY_LIMIT_MAX, history)))
         self.chk_changes.setChecked(bool(s["only_changes"]))
         self.chk_include.setChecked(bool(s["include_suspended"]))
@@ -728,8 +749,15 @@ class FlattenDialog(QDialog):
         if d["found"] == 0:
             notes.append("查询为空：%s" % d["query"])
         if d["found"] != r["total"]:
-            notes.append("查到 %d 张，实际纳入 %d 张（部分卡缺少 due 字段）"
-                         % (d["found"], r["total"]))
+            # 差异有两个来源：超出窗口的卡、真正缺少 due 的卡，别混为一谈
+            missing_due = max(0, d["found"] - d["out_of_range"] - r["total"])
+            reasons = []
+            if d["out_of_range"]:
+                reasons.append("%d 张超出窗口" % d["out_of_range"])
+            if missing_due:
+                reasons.append("%d 张缺少 due 字段" % missing_due)
+            notes.append("查到 %d 张，实际纳入 %d 张（%s）"
+                         % (d["found"], r["total"], "，".join(reasons) or "原因未知"))
         if notes:
             row = self.table.rowCount()
             self.table.insertRow(row)
@@ -760,11 +788,11 @@ class FlattenDialog(QDialog):
             QMessageBox.critical(self, "错误", "无法标定今天，请重新模拟后再应用。")
             return
         # 主线程读当前 Anki 日界（后台不能碰 mw.col），读不到再让后台回退探测
-        now_hint, _ = anki_day_info()
+        now_hint, anchor_hint = anki_day_info()
 
         def apply_moves():
             # 写入前重新标定：窗口开着跨过 Anki 日界时，旧方案的相对天数会整体错一天
-            now = now_hint if now_hint is not None else calibrate_today()
+            now = now_hint if now_hint is not None else calibrate_today(anchor_hint)
             if now is None:
                 raise RuntimeError("无法标定今天，请重新模拟后再应用。")
             if int(now) != int(plan_today):
@@ -795,7 +823,7 @@ class FlattenDialog(QDialog):
         if self.combo_undo.currentIndex() <= 0:
             return
         bid = self.combo_undo.currentText().split(" ")[0]
-        today_hint, _ = anki_day_info()
+        today_hint, anchor_hint = anki_day_info()
 
         def load_and_rollback():
             logs = load_json(F_LOG, [])
@@ -806,7 +834,7 @@ class FlattenDialog(QDialog):
                         return logs, None, [], [], None
                     # 回滚可能发生在隔天，必须按「当前今天」重新标定，
                     # 才能把日志里的绝对 due 正确换算成 setDueDate 的相对天数
-                    today = today_hint if today_hint is not None else calibrate_today()
+                    today = today_hint if today_hint is not None else calibrate_today(anchor_hint)
                     if today is None:
                         raise RuntimeError("回滚时无法标定今天。")
                     failed, warnings, last_err = write_due(
@@ -921,9 +949,6 @@ class FlattenDialog(QDialog):
             QMessageBox.information(self, "完成", head)
         self.on_sim()
 
-    def _refresh_undo(self, ok, logs):
-        self._apply_undo(logs if ok else [])
-
     def closeEvent(self, event):
         self._closed = True
         _channels.pop(self._channel, None)
@@ -933,12 +958,13 @@ class FlattenDialog(QDialog):
                     timer.stop()
                 except Exception:
                     pass
-        # 只有用户真的改过参数才保存；关闭时同步写盘，避免进程退出丢掉后台任务
+        # 只有用户真的改过参数才保存；同步写盘保证退出不丢，但用短超时兜底，
+        # 避免 AnkiConnect 卡住时关窗要等满 REQUEST_TIMEOUT 秒
         if self._settings_dirty:
             self._settings_dirty = False
             payload = self._snapshot()
             try:
-                save_json(F_SETTINGS, payload)
+                save_json(F_SETTINGS, payload, timeout=CLOSE_SAVE_TIMEOUT)
             except Exception:
                 pass
         super().closeEvent(event)
