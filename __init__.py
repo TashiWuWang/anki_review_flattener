@@ -44,8 +44,8 @@ F_LOG = "_review_flattener_log.json"
 POLL_MS = 20
 
 DEFAULTS = {"window_days": 7, "deck_depth": 1, "target_deck": "",
-            "skip_today": True, "only_changes": True,
-            "include_suspended": False, "history_limit": HISTORY_LIMIT_DEFAULT}
+            "only_changes": True, "include_suspended": False,
+            "history_limit": HISTORY_LIMIT_DEFAULT}
 
 _seq = 0
 _batch_seq = 0
@@ -279,16 +279,21 @@ def calibrate_today():
     return None
 
 
-def compute_plan(root, days, skip_today, include_suspended=False):
-    start_r = 1 if skip_today else 0
-    end_r = start_r + days - 1
-    day_rs = [start_r + i for i in range(days)]
+def compute_plan(root, days, include_suspended=False):
     clause = (' deck:"%s"' % root.replace('"', '\\"')) if root else ""
     if not include_suspended:
         clause += " -is:suspended -is:buried"
 
+    # 自动决定窗口起点：今天还有到期/逾期任务就从今天排，全部完成则从明天排。
+    # Anki 复习完的卡 due 会移到未来，因此 prop:due<=0 查到的就是今天尚未完成的任务。
+    pending_today = len(find("is:review prop:due<=0%s" % clause))
+    start_r = 0 if pending_today else 1
+    end_r = start_r + days - 1
+    day_rs = [start_r + i for i in range(days)]
+
     diag = {"query": "", "found": 0, "overdue": 0,
-            "in_window": 0, "out_of_range": 0, "today": None}
+            "in_window": 0, "out_of_range": 0, "today": None,
+            "pending_today": pending_today}
 
     # 一次范围查询把「逾期(负数) + 今天 + 窗口内未来」全部拿回。
     # deck:"A" 在 Anki 搜索里本来就匹配 A 及所有层级的子牌组，
@@ -398,10 +403,9 @@ class FlattenDialog(QDialog):
             form.addRow(label, w)
         lay.addLayout(form)
 
-        self.chk_skip = QCheckBox("跳过今天（从明天开始排）")
         self.chk_changes = QCheckBox("仅显示有变化的日期")
         self.chk_include = QCheckBox("包含暂停 / 埋藏卡（默认排除）")
-        for w in (self.chk_skip, self.chk_changes, self.chk_include):
+        for w in (self.chk_changes, self.chk_include):
             lay.addWidget(w)
 
         row = QHBoxLayout()
@@ -437,7 +441,6 @@ class FlattenDialog(QDialog):
         self.spin_days.valueChanged.connect(self._changed)
         self.spin_depth.valueChanged.connect(self._on_depth)
         self.combo_deck.currentIndexChanged.connect(self._changed)
-        self.chk_skip.stateChanged.connect(self._changed)
         self.chk_include.stateChanged.connect(self._changed)
         self.spin_history.valueChanged.connect(self._changed)
         self.chk_changes.stateChanged.connect(self._render_last)
@@ -477,7 +480,7 @@ class FlattenDialog(QDialog):
         settings, decks, logs = data
         s = {**DEFAULTS, **settings}
         block = [self.spin_days, self.spin_depth, self.spin_history, self.combo_deck,
-                 self.chk_skip, self.chk_changes, self.chk_include]
+                 self.chk_changes, self.chk_include]
         for w in block:
             w.blockSignals(True)
         self.spin_days.setValue(int(s["window_days"]))
@@ -487,7 +490,6 @@ class FlattenDialog(QDialog):
         except Exception:
             history = HISTORY_LIMIT_DEFAULT
         self.spin_history.setValue(max(1, min(HISTORY_LIMIT_MAX, history)))
-        self.chk_skip.setChecked(bool(s["skip_today"]))
         self.chk_changes.setChecked(bool(s["only_changes"]))
         self.chk_include.setChecked(bool(s["include_suspended"]))
         self._apply_decks(decks, str(s.get("target_deck") or ""))
@@ -568,7 +570,6 @@ class FlattenDialog(QDialog):
         return {"window_days": self.spin_days.value(),
                 "deck_depth": self.spin_depth.value(),
                 "target_deck": self.combo_deck.currentData() or "",
-                "skip_today": self.chk_skip.isChecked(),
                 "only_changes": self.chk_changes.isChecked(),
                 "include_suspended": self.chk_include.isChecked(),
                 "history_limit": self._history_limit()}
@@ -577,10 +578,9 @@ class FlattenDialog(QDialog):
     def on_sim(self):
         root = self.combo_deck.currentData() or ""
         days = self.spin_days.value()
-        skip = self.chk_skip.isChecked()
         include = self.chk_include.isChecked()
         self._status("正在计算…")
-        run_bg(lambda: compute_plan(root, days, skip, include),
+        run_bg(lambda: compute_plan(root, days, include),
                self._on_plan, channel=self._channel, owner=self)
 
     def _on_plan(self, ok, r):
@@ -592,8 +592,9 @@ class FlattenDialog(QDialog):
         self._render(r)
         d = r["diag"]
         self._status(
-            "查到 %d · 窗口内 %d · 积压 %d · 共 %d 张，待调整 %d"
-            % (d["found"], d["in_window"], d["overdue"],
+            "今日待办 %d · 起点%s · 查到 %d · 窗口内 %d · 积压 %d · 共 %d 张，待调整 %d"
+            % (d.get("pending_today", 0), "今天" if r["start_r"] == 0 else "明天",
+               d["found"], d["in_window"], d["overdue"],
                r["total"], len(r["moves"])))
 
     def _render_last(self):
@@ -635,6 +636,10 @@ class FlattenDialog(QDialog):
 
         d = r["diag"]
         notes = []
+        if d.get("pending_today", 0):
+            notes.append("今日仍有 %d 张待复习，从今天开始排。" % d["pending_today"])
+        else:
+            notes.append("今日任务已完成，自动从明天开始排。")
         if degraded:
             notes.append("各日已均衡，无变化；已显示全部日期，仍可再次模拟。")
         if d["out_of_range"]:
