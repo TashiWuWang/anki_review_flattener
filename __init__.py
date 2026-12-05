@@ -44,7 +44,7 @@ F_LOG = "_review_flattener_log.json"
 POLL_MS = 20
 
 DEFAULTS = {"window_days": 7, "deck_depth": 1, "target_deck": "",
-            "skip_today": True, "dry_run": True, "only_changes": True,
+            "skip_today": True, "only_changes": True,
             "include_suspended": False, "history_limit": HISTORY_LIMIT_DEFAULT}
 
 _seq = 0
@@ -399,10 +399,9 @@ class FlattenDialog(QDialog):
         lay.addLayout(form)
 
         self.chk_skip = QCheckBox("跳过今天（从明天开始排）")
-        self.chk_dry = QCheckBox("干跑模式（仅模拟，不写入）")
         self.chk_changes = QCheckBox("仅显示有变化的日期")
         self.chk_include = QCheckBox("包含暂停 / 埋藏卡（默认排除）")
-        for w in (self.chk_skip, self.chk_dry, self.chk_changes, self.chk_include):
+        for w in (self.chk_skip, self.chk_changes, self.chk_include):
             lay.addWidget(w)
 
         row = QHBoxLayout()
@@ -478,7 +477,7 @@ class FlattenDialog(QDialog):
         settings, decks, logs = data
         s = {**DEFAULTS, **settings}
         block = [self.spin_days, self.spin_depth, self.spin_history, self.combo_deck,
-                 self.chk_skip, self.chk_dry, self.chk_changes, self.chk_include]
+                 self.chk_skip, self.chk_changes, self.chk_include]
         for w in block:
             w.blockSignals(True)
         self.spin_days.setValue(int(s["window_days"]))
@@ -489,7 +488,6 @@ class FlattenDialog(QDialog):
             history = HISTORY_LIMIT_DEFAULT
         self.spin_history.setValue(max(1, min(HISTORY_LIMIT_MAX, history)))
         self.chk_skip.setChecked(bool(s["skip_today"]))
-        self.chk_dry.setChecked(bool(s["dry_run"]))
         self.chk_changes.setChecked(bool(s["only_changes"]))
         self.chk_include.setChecked(bool(s["include_suspended"]))
         self._apply_decks(decks, str(s.get("target_deck") or ""))
@@ -571,7 +569,6 @@ class FlattenDialog(QDialog):
                 "deck_depth": self.spin_depth.value(),
                 "target_deck": self.combo_deck.currentData() or "",
                 "skip_today": self.chk_skip.isChecked(),
-                "dry_run": self.chk_dry.isChecked(),
                 "only_changes": self.chk_changes.isChecked(),
                 "include_suspended": self.chk_include.isChecked(),
                 "history_limit": self._history_limit()}
@@ -606,6 +603,14 @@ class FlattenDialog(QDialog):
     def _render(self, r):
         self.table.setRowCount(0)
         only = self.chk_changes.isChecked()
+        # 已展平且参数不变时，各日数量相同；若仍只显示变化行就只剩合计，
+        # 容易被误认为不能再次展平。此时自动退化为显示全部日期并提示。
+        changed = sum(1 for i, n in enumerate(r["new_c"]) if r["old_c"][i] != n)
+        if r["overdue"]:
+            changed += 1
+        degraded = only and changed == 0
+        if degraded:
+            only = False
         if _ANCHOR_DATE is not None and _ANCHOR_DAY is not None and r.get("today") is not None:
             # 用标定 today 时的本地日期做锚点，避免 Anki 日界线不是午夜时表头差一天
             base = _ANCHOR_DATE + timedelta(days=int(r["today"]) - _ANCHOR_DAY)
@@ -630,6 +635,8 @@ class FlattenDialog(QDialog):
 
         d = r["diag"]
         notes = []
+        if degraded:
+            notes.append("各日已均衡，无变化；已显示全部日期，仍可再次模拟。")
         if d["out_of_range"]:
             notes.append("越界 %d 张（今天标定可能偏移，请反馈状态栏）" % d["out_of_range"])
         if d["found"] == 0:
@@ -647,9 +654,6 @@ class FlattenDialog(QDialog):
     def on_apply(self):
         if not self._moves:
             QMessageBox.information(self, "提示", "没有需要调整的卡片。"); return
-        if self.chk_dry.isChecked():
-            QMessageBox.information(self, "干跑模式",
-                "模拟移动 %d 张卡（未写入）。取消勾选后再点应用。" % len(self._moves)); return
         if QMessageBox.question(
                 self, "确认",
                 "确定修改 %d 张卡的到期日吗？\n\n"
