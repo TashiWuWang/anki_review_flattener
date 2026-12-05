@@ -1,4 +1,7 @@
 {
   "anki_connect_port": 8765,
-  "chunk_size": 200
+  "chunk_size": 200,
+  "request_timeout_sec": 15,
+  "history_limit_default": 10,
+  "history_limit_max": 100
 }

@@ -36,19 +36,36 @@ from anki.hooks import addHook
 ADDON = "anki_review_flattener"
 AC_PORT = 8765          # 由 config.json 覆盖，见 _setup()
 CHUNK_SIZE = 200        # 大牌组分批读取，避免单次请求过大
+REQUEST_TIMEOUT = 15    # 单次 Anki-Connect 请求超时（秒），由 config.json 覆盖
+HISTORY_LIMIT_DEFAULT = 10
+HISTORY_LIMIT_MAX = 100
 F_SETTINGS = "_review_flattener_settings.json"
 F_LOG = "_review_flattener_log.json"
 POLL_MS = 20
 
 DEFAULTS = {"window_days": 7, "deck_depth": 1, "target_deck": "",
             "skip_today": True, "dry_run": True, "only_changes": True,
-            "include_suspended": False}
+            "include_suspended": False, "history_limit": HISTORY_LIMIT_DEFAULT}
 
 _seq = 0
+_batch_seq = 0
 _channels = {}
 _MENU_ADDED = False
 _ANCHOR_DATE = None     # 标定 today 时的本地日期，用于表格日期与 Anki 日界对齐
 _ANCHOR_DAY = None
+
+
+def owner_alive(owner):
+    """判断回调接收方是否还存在且未关闭，防止后台结果打到已关闭的对话框。"""
+    if owner is None:
+        return True
+    try:
+        if getattr(owner, "_closed", False):
+            return False
+        owner.objectName()  # 已删除的 Qt 包装对象会在这里抛 RuntimeError
+        return True
+    except Exception:
+        return False
 
 
 def chunks(lst, size):
@@ -59,10 +76,11 @@ def chunks(lst, size):
 
 
 # ==================== 后台调用（核心修复） ====================
-def run_bg(fn, on_done=None, channel=None):
+def run_bg(fn, on_done=None, channel=None, owner=None):
     """
     后台线程执行 fn()（内部可以任意同步调用 ac），结果由主线程的 QTimer 轮询取回。
     channel 相同的任务，只交付最后一次的结果，避免参数连改时旧结果覆盖新结果。
+    owner 是接收回调的 Qt 对象；关闭后直接丢弃结果，不再触碰界面。
     """
     global _seq
     q = queue.Queue()
@@ -90,6 +108,8 @@ def run_bg(fn, on_done=None, channel=None):
                 return
             _channels.pop(channel, None)
         if on_done:
+            if owner is not None and not owner_alive(owner):
+                return
             on_done(ok, val)
     QTimer.singleShot(POLL_MS, poll)
 
@@ -99,17 +119,11 @@ def ac(action, **params):
     body = json.dumps({"action": action, "params": params, "version": 6}).encode("utf-8")
     req = urllib.request.Request(
         "http://127.0.0.1:%d" % AC_PORT, body, {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     if data.get("error"):
         raise RuntimeError(str(data["error"]))
     return data.get("result")
-
-
-def multi(actions):
-    """multi 的子错误是隔离的：外层 error 恒为 null，必须逐条检查子响应。"""
-    replies = ac("multi", actions=[dict(a, version=6) for a in actions]) or []
-    return sum(1 for r in replies if isinstance(r, dict) and r.get("error"))
 
 
 def load_json(filename, default):
@@ -139,8 +153,8 @@ def write_due(pairs, today):
     pairs: [(cardId, 绝对 due)]；按「相对今天的天数」分组，调用 AnkiConnect
     原生调度命令 setDueDate（一次可带一批同天到期的卡）。
 
-    返回 (failed_ids, last_err)：failed_ids 是真正没写成功的 card id 列表，
-    调用方据此只把成功的移动记入回滚日志，避免回滚改到没动过的卡。
+    返回 (failed_ids, warnings, last_err)：failed_ids 是真正没写成功的 card id，
+    调用方只把成功移动记入回滚日志；warnings 记录语义被改动的情况。
 
     【为什么不用 setSpecificValueOfCard 写 due】
     Anki 26 + 新版 AnkiConnect 把 due/ivl/memory_state 列为 protected state，
@@ -153,26 +167,29 @@ def write_due(pairs, today):
     后续调度依据的是 memory_state，不使用当前 interval，因此记忆状态不受影响。
     """
     if not pairs:
-        return [], None
+        return [], [], None
     buckets = {}
     for cid, due in pairs:
         r = int(due) - int(today)
         buckets.setdefault(r, []).append(int(cid))
 
-    failed_ids, last_err = [], None
+    failed_ids, warnings, last_err = [], [], None
     total = sum(len(v) for v in buckets.values())
     for r, cids in sorted(buckets.items()):
-        # 负数天数（回滚到逾期）部分版本不接受；失败时退到 0（今天到期）
+        # 负数天数（回滚到逾期）部分版本不接受；失败时退到 0（今天到期），但必须提示
         candidates = [str(r)] if r >= 0 else [str(r), "0"]
-        ok = False
+        used_days, ok = None, False
         for days_str in candidates:
             try:
                 ac("setDueDate", cards=cids, days=days_str)
-                ok = True
+                used_days, ok = days_str, True
                 break
             except Exception as e:
                 last_err = e
         if ok:
+            if r < 0 and used_days == "0":
+                warnings.append("有 %d 张卡原本应逾期 %d 天，Anki 拒绝负天数，已改为今天到期。"
+                                % (len(cids), r))
             continue
         # 老版 AnkiConnect 若没有 setDueDate，再尝试逐卡直接写字段。
         # multi 的子错误是隔离的，必须逐条看，不能只看外层 error。
@@ -193,7 +210,7 @@ def write_due(pairs, today):
             failed_ids.extend(cids[len(replies):])
     if failed_ids and len(failed_ids) == total and last_err:
         raise RuntimeError("setDueDate 写入失败（%d 张）：%s" % (len(failed_ids), last_err))
-    return failed_ids, last_err
+    return failed_ids, warnings, last_err
 
 
 # ==================== 保留率 / 范围 / 配额 ====================
@@ -355,12 +372,14 @@ class FlattenDialog(QDialog):
         self.resize(560, 600)
         self._deck_id = deck_id
         self._moves, self._last = [], None
+        self._closed = False
+        self._settings_dirty = False
         self._channel = "sim:%d" % id(self)
         self._build_ui()
         self._status("正在连接 Anki-Connect…")
         self._set_enabled(False)
         # 初始化三次读取合并成一次后台往返，避免连续阻塞
-        run_bg(self._load_all, self._on_init_data)
+        run_bg(self._load_all, self._on_init_data, owner=self)
 
     # ---------- UI ----------
     def _build_ui(self):
@@ -370,9 +389,12 @@ class FlattenDialog(QDialog):
         form = QFormLayout()
         self.spin_days = QSpinBox(); self.spin_days.setRange(1, 365)
         self.spin_depth = QSpinBox(); self.spin_depth.setRange(1, 5)
+        self.spin_history = QSpinBox()
+        self.spin_history.setRange(1, HISTORY_LIMIT_MAX)
+        self.spin_history.setValue(HISTORY_LIMIT_DEFAULT)
         self.combo_deck = QComboBox()
         for label, w in [("窗口天数:", self.spin_days), ("牌组深度:", self.spin_depth),
-                         ("目标牌组:", self.combo_deck)]:
+                         ("保留批次:", self.spin_history), ("目标牌组:", self.combo_deck)]:
             form.addRow(label, w)
         lay.addLayout(form)
 
@@ -418,10 +440,13 @@ class FlattenDialog(QDialog):
         self.combo_deck.currentIndexChanged.connect(self._changed)
         self.chk_skip.stateChanged.connect(self._changed)
         self.chk_include.stateChanged.connect(self._changed)
+        self.spin_history.valueChanged.connect(self._changed)
         self.chk_changes.stateChanged.connect(self._render_last)
 
-        self._timer = QTimer(self); self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self.on_sim)
+        self._sim_timer = QTimer(self); self._sim_timer.setSingleShot(True)
+        self._sim_timer.timeout.connect(self.on_sim)
+        self._save_timer = QTimer(self); self._save_timer.setSingleShot(True)
+        self._save_timer.timeout.connect(self._save_settings_debounced)
 
     def _status(self, text):
         self.lbl_status.setText(text)
@@ -440,7 +465,7 @@ class FlattenDialog(QDialog):
         self._status("正在重新连接 Anki-Connect…")
         self._set_enabled(False)
         self.btn_retry.setVisible(False)
-        run_bg(self._load_all, self._on_init_data)
+        run_bg(self._load_all, self._on_init_data, owner=self)
 
     def _on_init_data(self, ok, data):
         if not ok:
@@ -452,12 +477,17 @@ class FlattenDialog(QDialog):
             return
         settings, decks, logs = data
         s = {**DEFAULTS, **settings}
-        block = [self.spin_days, self.spin_depth, self.combo_deck,
+        block = [self.spin_days, self.spin_depth, self.spin_history, self.combo_deck,
                  self.chk_skip, self.chk_dry, self.chk_changes, self.chk_include]
         for w in block:
             w.blockSignals(True)
         self.spin_days.setValue(int(s["window_days"]))
         self.spin_depth.setValue(int(s["deck_depth"]))
+        try:
+            history = int(s.get("history_limit", HISTORY_LIMIT_DEFAULT))
+        except Exception:
+            history = HISTORY_LIMIT_DEFAULT
+        self.spin_history.setValue(max(1, min(HISTORY_LIMIT_MAX, history)))
         self.chk_skip.setChecked(bool(s["skip_today"]))
         self.chk_dry.setChecked(bool(s["dry_run"]))
         self.chk_changes.setChecked(bool(s["only_changes"]))
@@ -497,11 +527,17 @@ class FlattenDialog(QDialog):
             self.combo_deck.setCurrentIndex(i)
         self.combo_deck.blockSignals(False)
 
+    def _history_limit(self):
+        try:
+            return max(1, min(HISTORY_LIMIT_MAX, int(self.spin_history.value())))
+        except Exception:
+            return HISTORY_LIMIT_DEFAULT
+
     def _apply_undo(self, logs):
         cur = self.combo_undo.currentText()
         self.combo_undo.clear()
         self.combo_undo.addItem("选择批次...")
-        for e in logs[-10:]:
+        for e in logs[-self._history_limit():]:
             if not e.get("rolled_back"):
                 d = str(e.get("time", "")).split("T")[0]
                 self.combo_undo.addItem("%s (%s) | 移动 %d 张" %
@@ -512,13 +548,22 @@ class FlattenDialog(QDialog):
 
     # ---------- 参数变化 ----------
     def _changed(self):
-        run_bg(lambda: save_json(F_SETTINGS, self._snapshot()))
-        self._timer.stop(); self._timer.start(300)
+        # 只标记脏数据；真正写盘在防抖定时器里做，避免 SpinBox 连点产生多次写入。
+        self._settings_dirty = True
+        self._save_timer.stop(); self._save_timer.start(300)
+        self._sim_timer.stop(); self._sim_timer.start(300)
+
+    def _save_settings_debounced(self):
+        if not self._settings_dirty:
+            return
+        self._settings_dirty = False
+        payload = self._snapshot()  # 必须在主线程取值，worker 不碰 Qt 对象
+        run_bg(lambda: save_json(F_SETTINGS, payload))
 
     def _on_depth(self):
         saved = self.combo_deck.currentData() or ""
         run_bg(lambda: ac("deckNamesAndIds") or {},
-               lambda ok, v: self._apply_decks(v if ok else {}, saved))
+               lambda ok, v: self._apply_decks(v if ok else {}, saved), owner=self)
         self._changed()
 
     def _snapshot(self):
@@ -528,7 +573,8 @@ class FlattenDialog(QDialog):
                 "skip_today": self.chk_skip.isChecked(),
                 "dry_run": self.chk_dry.isChecked(),
                 "only_changes": self.chk_changes.isChecked(),
-                "include_suspended": self.chk_include.isChecked()}
+                "include_suspended": self.chk_include.isChecked(),
+                "history_limit": self._history_limit()}
 
     # ---------- 模拟 ----------
     def on_sim(self):
@@ -538,7 +584,7 @@ class FlattenDialog(QDialog):
         include = self.chk_include.isChecked()
         self._status("正在计算…")
         run_bg(lambda: compute_plan(root, days, skip, include),
-               self._on_plan, channel=self._channel)
+               self._on_plan, channel=self._channel, owner=self)
 
     def _on_plan(self, ok, r):
         if not ok:
@@ -631,7 +677,8 @@ class FlattenDialog(QDialog):
 
         self._set_enabled(False)
         self._status("正在写入 %d 张卡…" % len(moves))
-        run_bg(apply_moves, lambda ok, result: self._after_write(ok, result, moves, "应用"))
+        run_bg(apply_moves, lambda ok, result: self._after_write(ok, result, moves, "应用"),
+               owner=self)
 
     def on_undo(self):
         if self.combo_undo.currentIndex() <= 0:
@@ -644,23 +691,24 @@ class FlattenDialog(QDialog):
                 if e.get("id") == bid and not e.get("rolled_back"):
                     moves = e.get("moves", [])
                     if not moves:
-                        return logs, None, [], None
+                        return logs, None, [], [], None
                     # 回滚可能发生在隔天，必须按「当前今天」重新标定，
                     # 才能把日志里的绝对 due 正确换算成 setDueDate 的相对天数
                     today = calibrate_today()
                     if today is None:
                         raise RuntimeError("回滚时无法标定今天。")
-                    failed, last_err = write_due([(m[0], m[1]) for m in moves], today)
+                    failed, warnings, last_err = write_due(
+                        [(m[0], m[1]) for m in moves], today)
                     e["rollback_failed"] = [int(x) for x in failed]
                     # 有失败就留在撤销历史里允许重试；全成功才标记已回滚
                     if not failed:
                         e["rolled_back"] = True
-                    return logs, moves, failed, last_err
-            return logs, None, [], None
+                    return logs, moves, failed, warnings, last_err
+            return logs, None, [], [], None
 
         self._set_enabled(False)
         self._status("正在回滚…")
-        run_bg(load_and_rollback, self._after_rollback)
+        run_bg(load_and_rollback, self._after_rollback, owner=self)
 
     def _after_write(self, ok, result, moves, title):
         if not ok:
@@ -668,35 +716,48 @@ class FlattenDialog(QDialog):
             self._status("写入失败")
             QMessageBox.critical(self, "错误", "写入失败：%s" % result)
             return
-        failed, last_err = result
+        failed, warnings, last_err = result
         failed_set = set(int(x) for x in failed)
         success = [m for m in moves if int(m[0]) not in failed_set]
         err = len(failed_set)
-        # 只把真正写成功的卡记入撤销日志；失败卡若回滚会被错误地改回原日期
-        if success:
-            entry = {"id": datetime.now().strftime("%Y%m%d_%H%M%S"),
-                     "time": datetime.now().isoformat(),
-                     "moves": [list(m) for m in success],
-                     "failed": [int(x) for x in failed],
-                     "rolled_back": False}
+        if not success:
+            self._finish_action(title, 0, err, warnings, last_err)
+            return
 
-            def save():
-                cur = load_json(F_LOG, [])
-                cur.append(entry)
-                save_json(F_LOG, cur[-10:])
-                return cur[-10:]
+        # 微秒 + 序号，避免同一秒连续应用时批次 id 撞车
+        global _batch_seq
+        _batch_seq += 1
+        batch_id = "%s_%04d" % (datetime.now().strftime("%Y%m%d_%H%M%S_%f"),
+                                _batch_seq % 10000)
+        entry = {"id": batch_id,
+                 "time": datetime.now().isoformat(),
+                 "moves": [list(m) for m in success],
+                 "failed": [int(x) for x in failed],
+                 "rolled_back": False}
+        limit = self._history_limit()
 
-            run_bg(save, self._refresh_undo)
-        self._set_enabled(True)
-        detail = "，%d 张失败" % err if err else ""
-        self._status("%s完成：%d 张成功%s" % (title, len(success), detail))
-        if err and last_err:
-            QMessageBox.warning(self, "完成", "%s %d 张卡%s\n\n%s" %
-                                (title, len(success), detail, last_err))
-        else:
-            QMessageBox.information(self, "完成", "%s %d 张卡%s" %
-                                    (title, len(success), detail))
-        self.on_sim()
+        def save():
+            cur = load_json(F_LOG, [])
+            cur.append(entry)
+            kept = cur[-limit:]
+            save_json(F_LOG, kept)
+            return kept
+
+        self._status("正在保存撤销日志…")
+        run_bg(save, lambda ok_log, logs: self._after_log_saved(
+                   ok_log, logs, title, len(success), err, warnings, last_err),
+               owner=self)
+
+    def _after_log_saved(self, ok, logs, title, count, err, warnings, last_err):
+        if not ok:
+            self._set_enabled(True)
+            self._status("撤销日志保存失败")
+            QMessageBox.warning(self, "完成",
+                                "%s %d 张卡，但撤销日志保存失败：%s" % (title, count, logs))
+            self.on_sim()
+            return
+        self._apply_undo(logs)
+        self._finish_action(title, count, err, warnings, last_err)
 
     def _after_rollback(self, ok, data):
         if not ok:
@@ -704,31 +765,67 @@ class FlattenDialog(QDialog):
             self._status("回滚失败")
             QMessageBox.critical(self, "错误", "回滚失败：%s" % data)
             return
-        logs, moves, failed, last_err = data
+        logs, moves, failed, warnings, last_err = data
         if moves is None:
             self._set_enabled(True)
             self._status("就绪")
             QMessageBox.information(self, "提示", "该批次没有记录或已回滚。")
             return
-        err = len(failed)
-        run_bg(lambda: (save_json(F_LOG, logs[-10:]), logs[-10:])[1],
-               self._refresh_undo)
+        limit = self._history_limit()
+
+        def save():
+            kept = logs[-limit:]
+            save_json(F_LOG, kept)
+            return kept
+
+        self._status("正在保存撤销日志…")
+        run_bg(save, lambda ok_log, kept: self._after_rollback_log_saved(
+                   ok_log, kept, moves, failed, warnings, last_err),
+               owner=self)
+
+    def _after_rollback_log_saved(self, ok, logs, moves, failed, warnings, last_err):
+        if not ok:
+            self._set_enabled(True)
+            self._status("撤销日志保存失败")
+            QMessageBox.warning(self, "完成", "回滚已执行，但撤销日志保存失败：%s" % logs)
+            self.on_sim()
+            return
+        self._apply_undo(logs)
+        self._finish_action("回滚", len(moves) - len(failed), len(failed), warnings, last_err)
+
+    def _finish_action(self, title, count, err, warnings, last_err):
         self._set_enabled(True)
         detail = "，%d 张失败" % err if err else ""
-        self._status("回滚完成：%d 张成功%s" % (len(moves) - err, detail))
+        self._status("%s完成：%d 张成功%s" % (title, count, detail))
+        head = "%s %d 张卡%s" % (title, count, detail)
+        lines = [head]
+        for w in (warnings or []):
+            lines.extend(["", str(w)])
         if err and last_err:
-            QMessageBox.warning(self, "完成", "已回滚 %d 张卡%s\n\n%s" %
-                                (len(moves) - err, detail, last_err))
+            lines.extend(["", str(last_err)])
+        if (warnings or (err and last_err)):
+            QMessageBox.warning(self, "完成", "\n".join(lines))
         else:
-            QMessageBox.information(self, "完成", "已回滚 %d 张卡%s" %
-                                    (len(moves) - err, detail))
+            QMessageBox.information(self, "完成", head)
         self.on_sim()
 
     def _refresh_undo(self, ok, logs):
         self._apply_undo(logs if ok else [])
 
     def closeEvent(self, event):
-        run_bg(lambda: save_json(F_SETTINGS, self._snapshot()))
+        self._closed = True
+        _channels.pop(self._channel, None)
+        for timer in (getattr(self, "_sim_timer", None), getattr(self, "_save_timer", None)):
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+        # 只有用户真的改过参数才保存；关闭时不再无条件覆盖外部写入的设置
+        if self._settings_dirty:
+            self._settings_dirty = False
+            payload = self._snapshot()
+            run_bg(lambda: save_json(F_SETTINGS, payload))
         super().closeEvent(event)
 
 
@@ -741,11 +838,18 @@ def _open(parent=None, deck_id=None):
 
 
 def _setup():
-    global AC_PORT, CHUNK_SIZE, _MENU_ADDED
+    global AC_PORT, CHUNK_SIZE, REQUEST_TIMEOUT
+    global HISTORY_LIMIT_DEFAULT, HISTORY_LIMIT_MAX, _MENU_ADDED
     try:
         cfg = mw.addonManager.getConfig(ADDON) or {}
         AC_PORT = int(cfg.get("anki_connect_port", AC_PORT))
-        CHUNK_SIZE = int(cfg.get("chunk_size", CHUNK_SIZE))
+        CHUNK_SIZE = max(1, int(cfg.get("chunk_size", CHUNK_SIZE)))
+        REQUEST_TIMEOUT = max(1, int(cfg.get("request_timeout_sec", REQUEST_TIMEOUT)))
+        HISTORY_LIMIT_DEFAULT = max(1, int(cfg.get("history_limit_default",
+                                                 HISTORY_LIMIT_DEFAULT)))
+        HISTORY_LIMIT_MAX = max(HISTORY_LIMIT_DEFAULT,
+                                int(cfg.get("history_limit_max", HISTORY_LIMIT_MAX)))
+        DEFAULTS["history_limit"] = HISTORY_LIMIT_DEFAULT
     except Exception:
         pass
     if _MENU_ADDED:
