@@ -34,16 +34,28 @@ from aqt.qt import *
 from anki.hooks import addHook
 
 ADDON = "anki_review_flattener"
-AC_PORT = 8765
+AC_PORT = 8765          # 由 config.json 覆盖，见 _setup()
+CHUNK_SIZE = 200        # 大牌组分批读取，避免单次请求过大
 F_SETTINGS = "_review_flattener_settings.json"
 F_LOG = "_review_flattener_log.json"
 POLL_MS = 20
 
 DEFAULTS = {"window_days": 7, "deck_depth": 1, "target_deck": "",
-            "skip_today": True, "dry_run": True, "only_changes": True}
+            "skip_today": True, "dry_run": True, "only_changes": True,
+            "include_suspended": False}
 
 _seq = 0
 _channels = {}
+_MENU_ADDED = False
+_ANCHOR_DATE = None     # 标定 today 时的本地日期，用于表格日期与 Anki 日界对齐
+_ANCHOR_DAY = None
+
+
+def chunks(lst, size):
+    """把列表切成固定大小的块，避免 AnkiConnect 单次请求过大。"""
+    size = max(1, int(size))
+    for i in range(0, len(lst), size):
+        yield lst[i:i + size]
 
 
 # ==================== 后台调用（核心修复） ====================
@@ -73,8 +85,10 @@ def run_bg(fn, on_done=None, channel=None):
         except queue.Empty:
             QTimer.singleShot(POLL_MS, poll)
             return
-        if channel and _channels.get(channel) != ticket:
-            return
+        if channel:
+            if _channels.get(channel) != ticket:
+                return
+            _channels.pop(channel, None)
         if on_done:
             on_done(ok, val)
     QTimer.singleShot(POLL_MS, poll)
@@ -120,7 +134,7 @@ def find(query):
 
 
 # ==================== 写卡：AnkiConnect 原生 setDueDate ====================
-def write_due(pairs, today, cancel=None):
+def write_due(pairs, today):
     """
     pairs: [(cardId, 绝对 due)]；按「相对今天的天数」分组，调用 AnkiConnect
     原生调度命令 setDueDate（一次可带一批同天到期的卡）。
@@ -148,9 +162,6 @@ def write_due(pairs, today, cancel=None):
     failed_ids, last_err = [], None
     total = sum(len(v) for v in buckets.values())
     for r, cids in sorted(buckets.items()):
-        if cancel is not None and cancel.is_set():
-            failed_ids.extend(cids)
-            continue
         # 负数天数（回滚到逾期）部分版本不接受；失败时退到 0（今天到期）
         candidates = [str(r)] if r >= 0 else [str(r), "0"]
         ok = False
@@ -229,6 +240,7 @@ def calibrate_today():
     一次 multi 批量探测 prop:due=r（r 含负数=逾期），找到第一张卡后用 due-r 反推。
     不带牌组限定，避免因目标牌组今天恰好没卡而标定失败。
     """
+    global _ANCHOR_DATE, _ANCHOR_DAY
     rs = [0]
     for k in range(1, 11):
         rs += [k, -k]
@@ -243,15 +255,20 @@ def calibrate_today():
             continue
         pi = ac("cardsInfo", cards=[int(got[0])])
         if pi and "due" in pi[0]:
-            return int(pi[0]["due"]) - r
+            today = int(pi[0]["due"]) - r
+            _ANCHOR_DATE = datetime.now().date()
+            _ANCHOR_DAY = today
+            return today
     return None
 
 
-def compute_plan(root, days, skip_today):
+def compute_plan(root, days, skip_today, include_suspended=False):
     start_r = 1 if skip_today else 0
     end_r = start_r + days - 1
     day_rs = [start_r + i for i in range(days)]
     clause = (' deck:"%s"' % root.replace('"', '\\"')) if root else ""
+    if not include_suspended:
+        clause += " -is:suspended -is:buried"
 
     diag = {"query": "", "found": 0, "overdue": 0,
             "in_window": 0, "out_of_range": 0, "today": None}
@@ -270,11 +287,15 @@ def compute_plan(root, days, skip_today):
     if not ids:
         return empty
 
-    infos = {int(i["cardId"]): i for i in (ac("cardsInfo", cards=ids) or [])}
+    infos = {}
+    for part in chunks(ids, CHUNK_SIZE):
+        infos.update({int(i["cardId"]): i for i in (ac("cardsInfo", cards=part) or [])})
     if not any("due" in i for i in infos.values()):
         raise RuntimeError("cardsInfo 未返回 due 字段，请升级 Anki-Connect。")
+    reviews = {}
     try:
-        reviews = ac("getReviewsOfCards", cards=[str(i) for i in ids]) or {}
+        for part in chunks(ids, CHUNK_SIZE):
+            reviews.update(ac("getReviewsOfCards", cards=[str(i) for i in part]) or {})
     except Exception:
         reviews = {}
 
@@ -358,13 +379,16 @@ class FlattenDialog(QDialog):
         self.chk_skip = QCheckBox("跳过今天（从明天开始排）")
         self.chk_dry = QCheckBox("干跑模式（仅模拟，不写入）")
         self.chk_changes = QCheckBox("仅显示有变化的日期")
-        for w in (self.chk_skip, self.chk_dry, self.chk_changes):
+        self.chk_include = QCheckBox("包含暂停 / 埋藏卡（默认排除）")
+        for w in (self.chk_skip, self.chk_dry, self.chk_changes, self.chk_include):
             lay.addWidget(w)
 
         row = QHBoxLayout()
         self.btn_sim = QPushButton("模拟展平")
         self.btn_apply = QPushButton("应用此方案")
-        row.addWidget(self.btn_sim); row.addWidget(self.btn_apply)
+        self.btn_retry = QPushButton("重试连接")
+        self.btn_retry.setVisible(False)
+        row.addWidget(self.btn_sim); row.addWidget(self.btn_apply); row.addWidget(self.btn_retry)
         lay.addLayout(row)
 
         self.table = QTableWidget(0, 4)
@@ -388,10 +412,12 @@ class FlattenDialog(QDialog):
         self.btn_sim.clicked.connect(self.on_sim)
         self.btn_apply.clicked.connect(self.on_apply)
         self.btn_undo.clicked.connect(self.on_undo)
+        self.btn_retry.clicked.connect(self._retry_init)
         self.spin_days.valueChanged.connect(self._changed)
         self.spin_depth.valueChanged.connect(self._on_depth)
         self.combo_deck.currentIndexChanged.connect(self._changed)
         self.chk_skip.stateChanged.connect(self._changed)
+        self.chk_include.stateChanged.connect(self._changed)
         self.chk_changes.stateChanged.connect(self._render_last)
 
         self._timer = QTimer(self); self._timer.setSingleShot(True)
@@ -410,9 +436,16 @@ class FlattenDialog(QDialog):
                 ac("deckNamesAndIds") or {},
                 load_json(F_LOG, []))
 
+    def _retry_init(self):
+        self._status("正在重新连接 Anki-Connect…")
+        self._set_enabled(False)
+        self.btn_retry.setVisible(False)
+        run_bg(self._load_all, self._on_init_data)
+
     def _on_init_data(self, ok, data):
         if not ok:
             self._status("Anki-Connect 连接失败：%s" % data)
+            self.btn_retry.setVisible(True)
             QMessageBox.critical(
                 self, "错误",
                 "无法连接 Anki-Connect：%s\n\n请确认插件已启用、端口为 %d。" % (data, AC_PORT))
@@ -420,7 +453,7 @@ class FlattenDialog(QDialog):
         settings, decks, logs = data
         s = {**DEFAULTS, **settings}
         block = [self.spin_days, self.spin_depth, self.combo_deck,
-                 self.chk_skip, self.chk_dry, self.chk_changes]
+                 self.chk_skip, self.chk_dry, self.chk_changes, self.chk_include]
         for w in block:
             w.blockSignals(True)
         self.spin_days.setValue(int(s["window_days"]))
@@ -428,9 +461,11 @@ class FlattenDialog(QDialog):
         self.chk_skip.setChecked(bool(s["skip_today"]))
         self.chk_dry.setChecked(bool(s["dry_run"]))
         self.chk_changes.setChecked(bool(s["only_changes"]))
+        self.chk_include.setChecked(bool(s["include_suspended"]))
         self._apply_decks(decks, str(s.get("target_deck") or ""))
         for w in block:
             w.blockSignals(False)
+        self.btn_retry.setVisible(False)
         self._apply_undo(logs)
         self._set_enabled(True)
         self._status("就绪")
@@ -492,15 +527,17 @@ class FlattenDialog(QDialog):
                 "target_deck": self.combo_deck.currentData() or "",
                 "skip_today": self.chk_skip.isChecked(),
                 "dry_run": self.chk_dry.isChecked(),
-                "only_changes": self.chk_changes.isChecked()}
+                "only_changes": self.chk_changes.isChecked(),
+                "include_suspended": self.chk_include.isChecked()}
 
     # ---------- 模拟 ----------
     def on_sim(self):
         root = self.combo_deck.currentData() or ""
         days = self.spin_days.value()
         skip = self.chk_skip.isChecked()
+        include = self.chk_include.isChecked()
         self._status("正在计算…")
-        run_bg(lambda: compute_plan(root, days, skip),
+        run_bg(lambda: compute_plan(root, days, skip, include),
                self._on_plan, channel=self._channel)
 
     def _on_plan(self, ok, r):
@@ -522,7 +559,12 @@ class FlattenDialog(QDialog):
 
     def _render(self, r):
         self.table.setRowCount(0)
-        only, base = self.chk_changes.isChecked(), datetime.now().date()
+        only = self.chk_changes.isChecked()
+        if _ANCHOR_DATE is not None and _ANCHOR_DAY is not None and r.get("today") is not None:
+            # 用标定 today 时的本地日期做锚点，避免 Anki 日界线不是午夜时表头差一天
+            base = _ANCHOR_DATE + timedelta(days=int(r["today"]) - _ANCHOR_DAY)
+        else:
+            base = datetime.now().date()
 
         def add(label, o, n):
             if only and label != "合计" and o == n:
@@ -699,6 +741,16 @@ def _open(parent=None, deck_id=None):
 
 
 def _setup():
+    global AC_PORT, CHUNK_SIZE, _MENU_ADDED
+    try:
+        cfg = mw.addonManager.getConfig(ADDON) or {}
+        AC_PORT = int(cfg.get("anki_connect_port", AC_PORT))
+        CHUNK_SIZE = int(cfg.get("chunk_size", CHUNK_SIZE))
+    except Exception:
+        pass
+    if _MENU_ADDED:
+        return
+    _MENU_ADDED = True
     act = QAction("复习量展平器...", mw)
     act.triggered.connect(lambda: _open(mw))
     mw.form.menuTools.addAction(act)
