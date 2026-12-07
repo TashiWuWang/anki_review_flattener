@@ -23,7 +23,9 @@ setSpecificValueOfCard 写 due 会返回
 """
 import base64
 import json
+import os
 import queue
+import tempfile
 import threading
 import time
 import urllib.request
@@ -42,6 +44,7 @@ HISTORY_LIMIT_DEFAULT = 10
 HISTORY_LIMIT_MAX = 100
 F_SETTINGS = "_review_flattener_settings.json"
 F_LOG = "_review_flattener_log.json"
+F_LOG_LOCAL = "_review_flattener_log_local.json"  # 主日志写失败时的本地兜底
 POLL_MS = 20
 
 DEFAULTS = {"window_days": 7, "deck_depth": 1, "target_deck": "",
@@ -188,6 +191,58 @@ def load_json(filename, default):
 def save_json(filename, obj, *, timeout=None):
     data = base64.b64encode(json.dumps(obj, ensure_ascii=False).encode("utf-8")).decode("ascii")
     ac("storeMediaFile", filename=filename, data=data, timeout=timeout)
+
+
+def _local_paths(filename):
+    """本地兜底候选路径：优先插件目录，只读时退回临时目录。"""
+    base = os.path.dirname(os.path.abspath(__file__))
+    return [os.path.join(base, filename),
+            os.path.join(tempfile.gettempdir(), "anki_rf_" + filename)]
+
+
+def load_local_logs():
+    for path in _local_paths(F_LOG_LOCAL):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return data
+        except Exception:
+            continue
+    return []
+
+
+def save_local_logs(logs):
+    """写本地兜底；失败不影响主流程，调用方会提示。只留上限内最近批次。"""
+    kept = logs[-HISTORY_LIMIT_MAX:] if isinstance(logs, list) else []
+    for path in _local_paths(F_LOG_LOCAL):
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(kept, f, ensure_ascii=False)
+            os.replace(tmp, path)
+            return path
+        except Exception:
+            continue
+    return None
+
+
+def load_all_logs():
+    """主日志 + 本地兜底合并，按 id 去重；主日志优先，避免重复显示同一批次。"""
+    main = load_json(F_LOG, [])
+    local = load_local_logs()
+    if not isinstance(main, list):
+        main = []
+    seen = {str(e.get("id")) for e in main if isinstance(e, dict) and e.get("id")}
+    merged = list(main)
+    for e in local:
+        if not isinstance(e, dict):
+            continue
+        bid = str(e.get("id") or "")
+        if bid and bid not in seen:
+            merged.append(e)
+            seen.add(bid)
+    return merged
 
 
 def find(query):
@@ -524,6 +579,7 @@ class FlattenDialog(QDialog):
         self._deck_id = deck_id
         self._moves, self._last = [], None
         self._closed = False
+        self._write_busy = False
         self._settings_dirty = False
         self._save_seq = 0
         self._decks = {}
@@ -616,7 +672,7 @@ class FlattenDialog(QDialog):
     def _load_all(self):
         return (load_json(F_SETTINGS, {}),
                 ac("deckNamesAndIds") or {},
-                load_json(F_LOG, []))
+                load_all_logs())
 
     def _retry_init(self):
         self._status("正在重新连接 Anki-Connect…")
@@ -781,14 +837,24 @@ class FlattenDialog(QDialog):
         # 主线程读 Anki 日界，避免后台线程碰 mw.col
         today, anchor_date = anki_day_info()
         self._status("正在计算…")
+        # 计算期间旧方案已过期，禁止点应用 / 回滚，等新方案回来再恢复
+        if not getattr(self, "_write_busy", False):
+            self.btn_apply.setEnabled(False)
+            self.btn_undo.setEnabled(False)
         run_bg(lambda: compute_plan(root, days, include, today, anchor_date),
                self._on_plan, channel=self._channel, owner=self)
 
     def _on_plan(self, ok, r):
         if not ok:
             self._status("计算失败")
+            if not getattr(self, "_write_busy", False):
+                self.btn_apply.setEnabled(True)
+                self.btn_undo.setEnabled(True)
             QMessageBox.critical(self, "错误", "Anki-Connect：%s" % r)
             return
+        if not getattr(self, "_write_busy", False):
+            self.btn_apply.setEnabled(True)
+            self.btn_undo.setEnabled(True)
         self._moves, self._last = r["moves"], r
         self._render(r)
         d = r["diag"]
@@ -823,7 +889,8 @@ class FlattenDialog(QDialog):
                     if 0 <= idx < len(r["new_c"]):
                         touched.add(idx)
         changed = len(r.get("moves", []))
-        degraded = only and changed == 0
+        no_change = changed == 0
+        degraded = only and no_change
         if degraded:
             only = False
         if r.get("anchor_date") is not None:
@@ -857,8 +924,9 @@ class FlattenDialog(QDialog):
             notes.append("今日仍有 %d 张待复习，从今天开始排。" % d["pending_today"])
         else:
             notes.append("今日任务已完成，自动从明天开始排。")
-        if degraded:
-            notes.append("没有卡片需要调整；已显示全部日期，仍可再次模拟。")
+        if no_change:
+            notes.append("没有卡片需要调整；已显示全部日期，仍可再次模拟。"
+                         if degraded else "没有卡片需要调整，仍可再次模拟。")
         swapped = len([i for i in touched if r["old_c"][i] == r["new_c"][i]])
         if swapped:
             notes.append("%d 天数量不变但有卡片按保留率对调，已在表中列出。" % swapped)
@@ -956,6 +1024,7 @@ class FlattenDialog(QDialog):
                     "请重新模拟后再应用。" % (len(stale), len(missing), len(state_changed)))
             return write_due([(c, n) for c, _, n in moves], now)
 
+        self._write_busy = True
         self._set_enabled(False)
         self._status("正在写入 %d 张卡…" % len(moves))
         run_bg(apply_moves, lambda ok, result: self._after_write(ok, result, moves, "应用"),
@@ -975,7 +1044,7 @@ class FlattenDialog(QDialog):
         today_hint, anchor_hint = anki_day_info()
 
         def load_and_rollback():
-            logs = load_json(F_LOG, [])
+            logs = load_all_logs()
             for e in logs:
                 if not isinstance(e, dict):
                     continue
@@ -1000,12 +1069,14 @@ class FlattenDialog(QDialog):
                     return logs, moves, failed, warnings, last_err
             return logs, None, [], [], None
 
+        self._write_busy = True
         self._set_enabled(False)
         self._status("正在回滚…")
         run_bg(load_and_rollback, self._after_rollback, owner=self)
 
     def _after_write(self, ok, result, moves, title):
         if not ok:
+            self._write_busy = False
             self._set_enabled(True)
             self._status("写入失败")
             QMessageBox.critical(self, "错误", "写入失败：%s" % result)
@@ -1031,23 +1102,40 @@ class FlattenDialog(QDialog):
         limit = self._history_limit()
 
         def save():
-            cur = load_json(F_LOG, [])
+            cur = load_all_logs()
             cur.append(entry)
             kept = cur[-limit:]
-            save_json(F_LOG, kept)
+            try:
+                save_json(F_LOG, kept)
+            except Exception:
+                # 回调拿不到 kept（失败时 val 是异常），必须在 worker 里就地兜底
+                save_local_logs(kept)
+                raise
+            # 主日志已包含本地兜底的全部批次，成功后清空本地，避免重启后重复
+            save_local_logs([])
             return kept
 
         self._status("正在保存撤销日志…")
         run_bg(save, lambda ok_log, logs: self._after_log_saved(
-                   ok_log, logs, title, len(success), err, warnings, last_err),
+                   ok_log, logs, title, len(success), err, warnings, last_err, entry),
                owner=self)
 
-    def _after_log_saved(self, ok, logs, title, count, err, warnings, last_err):
+    def _after_log_saved(self, ok, logs, title, count, err, warnings, last_err, entry=None):
         if not ok:
+            # worker 已把 kept 写入本地兜底，这里只确认本次批次确实落盘
+            self._write_busy = False
             self._set_enabled(True)
-            self._status("撤销日志保存失败")
-            QMessageBox.warning(self, "完成",
-                                "%s %d 张卡，但撤销日志保存失败：%s" % (title, count, logs))
+            path = _local_paths(F_LOG_LOCAL)[0]
+            saved = (isinstance(entry, dict) and any(
+                isinstance(e, dict) and e.get("id") == entry.get("id")
+                for e in load_local_logs()))
+            self._status("撤销日志保存失败（已写本地兜底）" if saved else "撤销日志保存失败")
+            tip = "%s %d 张卡，但撤销日志保存失败：%s" % (title, count, logs)
+            if saved:
+                tip += "\n已写入本地兜底：%s\n下次启动会自动并入撤销历史。" % path
+            else:
+                tip += "\n本地兜底也不可用，请立即手动备份集合。"
+            QMessageBox.warning(self, "完成", tip)
             self.on_sim()
             return
         self._apply_undo(logs)
@@ -1055,12 +1143,14 @@ class FlattenDialog(QDialog):
 
     def _after_rollback(self, ok, data):
         if not ok:
+            self._write_busy = False
             self._set_enabled(True)
             self._status("回滚失败")
             QMessageBox.critical(self, "错误", "回滚失败：%s" % data)
             return
         logs, moves, failed, warnings, last_err = data
         if moves is None:
+            self._write_busy = False
             self._set_enabled(True)
             self._status("就绪")
             QMessageBox.information(self, "提示", "该批次没有记录或已回滚。")
@@ -1069,7 +1159,13 @@ class FlattenDialog(QDialog):
 
         def save():
             kept = logs[-limit:]
-            save_json(F_LOG, kept)
+            try:
+                save_json(F_LOG, kept)
+            except Exception:
+                # 回滚状态必须落本地，否则重启后批次仍显示未回滚，会被重复回滚
+                save_local_logs(kept)
+                raise
+            save_local_logs([])
             return kept
 
         self._status("正在保存撤销日志…")
@@ -1079,15 +1175,27 @@ class FlattenDialog(QDialog):
 
     def _after_rollback_log_saved(self, ok, logs, moves, failed, warnings, last_err):
         if not ok:
+            # worker 已把回滚状态写本地兜底，避免重启后重复回滚
+            self._write_busy = False
             self._set_enabled(True)
-            self._status("撤销日志保存失败")
-            QMessageBox.warning(self, "完成", "回滚已执行，但撤销日志保存失败：%s" % logs)
+            path = _local_paths(F_LOG_LOCAL)[0]
+            local = load_local_logs()
+            saved = any(isinstance(e, dict) and e.get("rolled_back")
+                        for e in local)
+            self._status("撤销日志保存失败（已写本地兜底）" if saved else "撤销日志保存失败")
+            tip = "回滚已执行，但撤销日志保存失败：%s" % logs
+            if saved:
+                tip += "\n已写入本地兜底：%s" % path
+            else:
+                tip += "\n本地兜底也不可用，请勿重复回滚。"
+            QMessageBox.warning(self, "完成", tip)
             self.on_sim()
             return
         self._apply_undo(logs)
         self._finish_action("回滚", len(moves) - len(failed), len(failed), warnings, last_err)
 
     def _finish_action(self, title, count, err, warnings, last_err):
+        self._write_busy = False
         self._set_enabled(True)
         detail = "，%d 张失败" % err if err else ""
         self._status("%s完成：%d 张成功%s" % (title, count, detail))
