@@ -352,6 +352,18 @@ def quotas(total, days):
     return [base + (1 if i < rem else 0) for i in range(days)]
 
 
+def first_level_deck(deck_name, root):
+    """取相对目标牌组的一级子牌组名；选中牌组自身的卡归为「(本牌组)」。"""
+    name = str(deck_name or "")
+    if root:
+        if name == root:
+            return "(本牌组)"
+        prefix = root + "::"
+        if name.startswith(prefix):
+            return name[len(prefix):].split("::")[0]
+    return name.split("::")[0] or "(未分组)"
+
+
 def deck_quotas(counts, days):
     """
     按子牌组分别均摊：组内各日数量差不超过 1 张。
@@ -474,7 +486,8 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
 
     empty = {"moves": [], "old_c": [0] * days, "new_c": [0] * days,
              "overdue": 0, "total": 0, "start_r": start_r,
-             "today": today, "anchor_date": anchor_date, "diag": diag, "snap": {}}
+             "today": today, "anchor_date": anchor_date, "diag": diag, "snap": {},
+             "deck_rows": {}}
     if not ids:
         diag["today"] = today
         return empty
@@ -510,7 +523,7 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
     diag["today"] = today
 
     cards, old_c, overdue = [], [0] * days, 0
-    snap = {}
+    snap, deck_rows = {}, {}
     for cid in ids:
         i = infos.get(cid)
         if not i or "due" not in i:
@@ -528,15 +541,20 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
         is_blocked = queue < 0 or cid in blocked
         snap[cid] = {"due": due, "blocked": is_blocked}
         rev = reviews.get(str(cid)) or reviews.get(cid) or []
-        cards.append({"id": cid, "due": due,
-                      "deck": str(i.get("deckName") or "") or "(未分组)",
+        deck_name = str(i.get("deckName") or "") or "(未分组)"
+        deck1 = first_level_deck(deck_name, root)
+        drow = deck_rows.setdefault(
+            deck1, {"old": [0] * days, "new": [0] * days, "overdue": 0})
+        cards.append({"id": cid, "due": due, "deck": deck_name, "deck1": deck1,
                       "ivl": int(i.get("interval") or 0),
                       "r_old": r_old,
                       "R": retrievability(i.get("interval"), rev, r_old)})
         if r_old < start_r:
             overdue += 1
+            drow["overdue"] += 1
         else:
             old_c[r_old - start_r] += 1
+            drow["old"][r_old - start_r] += 1
             diag["in_window"] += 1
 
     diag["overdue"] = overdue
@@ -559,11 +577,15 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
     moves = []
     for i, bucket in enumerate(buckets):
         new_due = today + day_rs[i]
-        moves.extend((c["id"], c["due"], new_due) for c in bucket if c["due"] != new_due)
+        for c in bucket:
+            deck_rows[c["deck1"]]["new"][i] += 1
+            if c["due"] != new_due:
+                moves.append((c["id"], c["due"], new_due))
 
     return {"moves": moves, "old_c": old_c, "new_c": target,
             "overdue": overdue, "total": len(cards), "start_r": start_r,
-            "today": today, "anchor_date": anchor_date, "diag": diag, "snap": snap}
+            "today": today, "anchor_date": anchor_date, "diag": diag, "snap": snap,
+            "deck_rows": deck_rows}
 
 
 # ==================== 通知行自动换行 ====================
@@ -924,23 +946,36 @@ class FlattenDialog(QDialog):
         else:
             base = datetime.now().date()
 
-        def add(label, o, n, idx=None, force=False):
+        def add(label, o, n, idx=None, force=False, detail=False):
             if only and label != "合计" and not force and idx not in touched:
                 return
             i = self.table.rowCount(); self.table.insertRow(i)
             d = n - o
             # 数量不变但确有卡片进出时，变化列标出「对调」，别只写 0
-            delta = "0（对调）" if d == 0 and idx in touched else (
+            delta = "0（对调）" if d == 0 and idx in touched and not detail else (
                 ("+" if d > 0 else "") + str(d))
             for col, text in enumerate([label, str(o), str(n), delta]):
                 self.table.setItem(i, col, QTableWidgetItem(text))
 
+        # 一级子牌组明细：紧跟所属日期行，合计行后附各组合计
+        deck_rows = r.get("deck_rows") or {}
+        deck_names = sorted(deck_rows)
         for i, n in enumerate(r["new_c"]):
             add((base + timedelta(days=r["start_r"] + i)).strftime("%m-%d"),
                 r["old_c"][i], n, idx=i)
+            if deck_names and (not only or i in touched):
+                for name in deck_names:
+                    dr = deck_rows[name]
+                    add("    " + name, dr["old"][i], dr["new"][i],
+                        idx=i, force=True, detail=True)
         if r["overdue"]:
             add("逾期/今日积压", r["overdue"], 0, force=True)
         add("合计", sum(r["old_c"]) + r["overdue"], sum(r["new_c"]))
+        for name in deck_names:
+            dr = deck_rows[name]
+            add("    " + name + "（合计）",
+                sum(dr["old"]) + dr["overdue"], sum(dr["new"]),
+                force=True, detail=True)
 
         d = r["diag"]
         notes = []
