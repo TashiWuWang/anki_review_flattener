@@ -352,6 +352,23 @@ def quotas(total, days):
     return [base + (1 if i < rem else 0) for i in range(days)]
 
 
+def deck_quotas(counts, days):
+    """
+    按子牌组分别均摊：组内各日数量差不超过 1 张。
+    各组的余数起点轮转错开，使合计仍等于全局均分（差也不超过 1 张）。
+    counts 用稳定顺序传入，保证同一集合每次模拟结果一致。
+    """
+    result, pos = {}, 0
+    for name, count in counts:
+        base, rem = divmod(max(0, int(count)), max(1, int(days)))
+        q = [base] * days
+        for k in range(rem):
+            q[(pos + k) % days] += 1
+        result[name] = q
+        pos = (pos + rem) % days
+    return result
+
+
 # ==================== 收集 + 双向展平 ====================
 def anki_day_info():
     """
@@ -443,7 +460,8 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
 
     diag = {"query": "", "found": 0, "overdue": 0,
             "in_window": 0, "out_of_range": 0, "out_ids": [], "today": None,
-            "pending_today": pending_today, "reviews_ok": True, "state_ok": True}
+            "pending_today": pending_today, "reviews_ok": True, "state_ok": True,
+            "deck_count": 0}
 
     # 一次范围查询把「逾期(负数) + 今天 + 窗口内未来」全部拿回。
     # deck:"A" 在 Anki 搜索里本来就匹配 A 及所有层级的子牌组，
@@ -511,6 +529,7 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
         snap[cid] = {"due": due, "blocked": is_blocked}
         rev = reviews.get(str(cid)) or reviews.get(cid) or []
         cards.append({"id": cid, "due": due,
+                      "deck": str(i.get("deckName") or "") or "(未分组)",
                       "ivl": int(i.get("interval") or 0),
                       "r_old": r_old,
                       "R": retrievability(i.get("interval"), rev, r_old)})
@@ -521,16 +540,21 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
             diag["in_window"] += 1
 
     diag["overdue"] = overdue
-    target = quotas(len(cards), days)
-    cards.sort(key=lambda c: (c["R"], -c["ivl"], c["due"]))
-    buckets = [[] for _ in range(days)]
-    left = list(target)
+    # 按子牌组分别展平：组内按保留率从低到高占满自己的配额，
+    # 各组余数错开起点，因此组内每日差 <=1，合计也保持全局均分。
+    groups = {}
     for c in cards:
-        for i in range(days):
-            if left[i] > 0:
-                buckets[i].append(c)
-                left[i] -= 1
-                break
+        groups.setdefault(c["deck"], []).append(c)
+    group_q = deck_quotas([(k, len(v)) for k, v in sorted(groups.items())], days)
+    diag["deck_count"] = len(groups)
+    buckets = [[] for _ in range(days)]
+    for deck in sorted(groups):
+        group = sorted(groups[deck], key=lambda c: (c["R"], -c["ivl"], c["due"]))
+        pos = 0
+        for i, n in enumerate(group_q[deck]):
+            buckets[i].extend(group[pos:pos + n])
+            pos += n
+    target = [len(b) for b in buckets]
 
     moves = []
     for i, bucket in enumerate(buckets):
@@ -920,6 +944,9 @@ class FlattenDialog(QDialog):
 
         d = r["diag"]
         notes = []
+        if d.get("deck_count", 0) > 1:
+            notes.append("按 %d 个子牌组分别均摊，各组每日数量差不超过 1 张。"
+                         % d["deck_count"])
         if d.get("pending_today", 0):
             notes.append("今日仍有 %d 张待复习，从今天开始排。" % d["pending_today"])
         else:
