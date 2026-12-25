@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.ankiaddon binary
+*.png binary
+*.jpg binary

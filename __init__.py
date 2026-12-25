@@ -169,7 +169,8 @@ def ac(action, *, timeout=None, **params):
     body = json.dumps({"action": action, "params": params, "version": 6}).encode("utf-8")
     req = urllib.request.Request(
         "http://127.0.0.1:%d" % AC_PORT, body, {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout if timeout is not None else REQUEST_TIMEOUT) as resp:
+    to = timeout if timeout is not None else REQUEST_TIMEOUT
+    with urllib.request.urlopen(req, timeout=to) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     if data.get("error"):
         raise RuntimeError(str(data["error"]))
@@ -250,6 +251,20 @@ def find(query):
 
 
 # ==================== 写卡：AnkiConnect 原生 setDueDate ====================
+def write_result(failed=(), unknown=(), warnings=(), error=None):
+    """写卡结果的统一结构：所有写入路径（应用 / 回滚）都返回这一个形状。
+
+    failed   确认没写成功的 card id（可以安全重试）
+    unknown  请求失败但无法确定是否已写入的 card id（必须按「可能已改」处理）
+    warnings 语义被改动但结果可用的提示，直接展示给用户
+    error    最后一次底层异常，用于失败时展示原因
+    """
+    return {"failed": sorted({int(x) for x in failed}),
+            "unknown": sorted({int(x) for x in unknown}),
+            "warnings": [str(w) for w in warnings],
+            "error": error}
+
+
 def write_due(pairs, today, suspended=None):
     """
     pairs: [(cardId, 绝对 due)]；按「相对今天的天数」分组，调用 AnkiConnect
@@ -259,9 +274,8 @@ def write_due(pairs, today, suspended=None):
     激活状态（Anki 原生调度命令的行为，实测 queue -1 → 2），写完必须重新暂停，
     否则用户只是想改到期日，却把这些卡放回了复习队列。
 
-    返回 (failed_ids, warnings, last_err, unknown_ids)：failed_ids 是确认没写成功的
-    card id；unknown_ids 是「请求失败但无法确定是否已写入」的卡（连接异常），
-    调用方必须把它们一并记进回滚日志，否则会出现改了却没有记录的卡。
+    返回 write_result() 的结构；调用方必须把 unknown 里的卡一并记进回滚日志，
+    否则会出现改了却没有记录的卡。
 
     【为什么不用 setSpecificValueOfCard 写 due】
     Anki 26 + 新版 AnkiConnect 把 due/ivl/memory_state 列为 protected state，
@@ -274,14 +288,13 @@ def write_due(pairs, today, suspended=None):
     后续调度依据的是 memory_state，不使用当前 interval，因此记忆状态不受影响。
     """
     if not pairs:
-        return [], [], None, []
-    sus = set(int(x) for x in (suspended or ()))
+        return write_result()
+    sus = {int(x) for x in (suspended or ())}
     buckets = {}
     for cid, due in pairs:
-        r = int(due) - int(today)
-        buckets.setdefault(r, []).append(int(cid))
+        buckets.setdefault(int(due) - int(today), []).append(int(cid))
 
-    failed_ids, unknown_ids, warnings, last_err = [], [], [], None
+    failed_ids, unknown_ids, warnings, error = [], [], [], None
     total = sum(len(v) for v in buckets.values())
     for r, cids in sorted(buckets.items()):
         # 负数天数（回滚到逾期）Anki 26 直接 InvalidInput，退到 0（今天到期）但必须提示
@@ -293,13 +306,13 @@ def write_due(pairs, today, suspended=None):
                 used_days, ok = days_str, True
                 break
             except Exception as e:
-                last_err = e
+                error = e
         if ok:
             if r < 0 and used_days == "0":
                 warnings.append("有 %d 张卡原本应逾期 %d 天，Anki 拒绝负天数，已改为今天到期。"
                                 % (len(cids), r))
             # setDueDate 会把暂停卡恢复成激活卡，按写入前的状态补回去
-            restore = [c for c in cids if int(c) in sus]
+            restore = [c for c in cids if c in sus]
             if restore:
                 try:
                     ac("suspend", cards=restore)
@@ -317,8 +330,8 @@ def write_due(pairs, today, suspended=None):
             replies = ac("multi", actions=actions) or []
         except Exception as e:
             # 整批请求失败：这些卡可能已经写进去了，不能当成功也不能当失败丢掉
-            last_err = e
-            unknown_ids.extend(int(c) for c in cids)
+            error = e
+            unknown_ids.extend(cids)
             continue
         for cid, rep in zip(cids, replies):
             if not isinstance(rep, dict) or rep.get("error"):
@@ -328,9 +341,9 @@ def write_due(pairs, today, suspended=None):
             failed_ids.extend(int(c) for c in cids[len(replies):])
     failed_set = set(failed_ids)
     unknown = [c for c in dict.fromkeys(unknown_ids) if c not in failed_set]
-    if last_err and total and len(failed_set) >= total:
-        raise RuntimeError("setDueDate 写入失败（%d 张）：%s" % (len(failed_set), last_err))
-    return sorted(failed_set), warnings, last_err, unknown
+    if error and total and len(failed_set) >= total:
+        raise RuntimeError("setDueDate 写入失败（%d 张）：%s" % (len(failed_set), error))
+    return write_result(failed_set, unknown, warnings, error)
 
 
 # ==================== 保留率 / 范围 / 配额 ====================
@@ -361,13 +374,6 @@ def retrievability(interval, reviews, r_old):
 
 def deck_level(name):
     return name.count("::") + 1
-
-
-def quotas(total, days):
-    if total <= 0 or days <= 0:
-        return [0] * max(0, days)
-    base, rem = divmod(total, days)
-    return [base + (1 if i < rem else 0) for i in range(days)]
 
 
 def first_level_deck(deck_name, root):
@@ -682,7 +688,7 @@ class FlattenDialog(QDialog):
         self._settings_rev = 0        # 每次参数变化 +1，用于判断写盘期间是否有新改动
         self._save_inflight = False   # 同一时刻只允许一次设置写入，避免乱序落地
         self._save_evt = None         # 在途写入的完成信号，关窗时要把顺序排清楚
-        self._save_seq = 0
+        self._save_attempt = 0     # 写盘序号，用于忽略过期写入的回调
         self._decks = {}
         self._logs = []
         self._channel = "sim:%d" % id(self)
@@ -889,8 +895,8 @@ class FlattenDialog(QDialog):
         self._settings_dirty = False
         rev = self._settings_rev
         payload = self._snapshot()  # 必须在主线程取值，worker 不碰 Qt 对象
-        self._save_seq += 1
-        seq = self._save_seq
+        self._save_attempt += 1
+        attempt = self._save_attempt
         self._save_inflight = True
         evt = threading.Event()
         self._save_evt = evt
@@ -906,7 +912,7 @@ class FlattenDialog(QDialog):
             if not owner_alive(self):
                 return
             self._save_inflight = False
-            if seq != self._save_seq:
+            if attempt != self._save_attempt:
                 return
             if not ok:
                 # 写失败要恢复脏标记，关窗时才能同步重试，否则这次改动直接丢。
@@ -1209,13 +1215,14 @@ class FlattenDialog(QDialog):
 
         def load_and_rollback():
             logs = load_all_logs()
+            empty = {"logs": logs, "moves": None, "write": None}
             for e in logs:
                 if not isinstance(e, dict):
                     continue
                 if e.get("id") == bid and not e.get("rolled_back"):
                     moves = e.get("moves", [])
                     if not isinstance(moves, list) or not moves:
-                        return logs, None, [], [], None, []
+                        return empty
                     if not all(isinstance(m, (list, tuple)) and len(m) >= 2
                                for m in moves):
                         raise RuntimeError("该批次记录损坏，无法安全回滚。")
@@ -1226,15 +1233,14 @@ class FlattenDialog(QDialog):
                         raise RuntimeError("回滚时无法标定今天。")
                     sus = e.get("suspended")
                     sus = sus if isinstance(sus, list) else []
-                    failed, warnings, last_err, unknown = write_due(
-                        [(m[0], m[1]) for m in moves], today, sus)
-                    stuck = sorted({int(x) for x in failed} | {int(x) for x in unknown})
+                    res = write_due([(m[0], m[1]) for m in moves], today, sus)
+                    stuck = sorted(set(res["failed"]) | set(res["unknown"]))
                     e["rollback_failed"] = stuck
                     # 有失败或结果未知就留在撤销历史里允许重试；全成功才标记已回滚
                     if not stuck:
                         e["rolled_back"] = True
-                    return logs, moves, failed, warnings, last_err, unknown
-            return logs, None, [], [], None, []
+                    return {"logs": logs, "moves": moves, "write": res}
+            return empty
 
         self._write_busy = True
         self._set_enabled(False)
@@ -1248,15 +1254,15 @@ class FlattenDialog(QDialog):
             self._status("写入失败")
             QMessageBox.critical(self, "错误", "写入失败：%s" % result)
             return
-        failed, warnings, last_err, unknown = result
-        warnings = list(warnings or [])
-        failed_set = set(int(x) for x in failed)
-        unknown_set = set(int(x) for x in unknown) - failed_set
+        failed_set = set(result["failed"])
+        unknown_set = set(result["unknown"]) - failed_set
+        warnings = list(result["warnings"])
+        error = result["error"]
         # 结果未知的卡可能已经写进去了，必须记进回滚日志；失败卡确定没动过
         success = [m for m in moves if int(m[0]) not in failed_set]
         err = len(failed_set)
         if not success:
-            self._finish_action(title, 0, err, warnings, last_err)
+            self._finish_action(title, 0, err, warnings, error)
             return
         if unknown_set:
             warnings.append("有 %d 张卡写入结果未知（连接异常），已一并记入撤销日志，可回滚核对。"
@@ -1294,10 +1300,10 @@ class FlattenDialog(QDialog):
         self._status("正在保存撤销日志…")
         run_bg(save, lambda ok_log, logs: self._after_log_saved(
                    ok_log, logs, title, len(success) - len(unknown_set), err,
-                   warnings, last_err, entry),
+                   warnings, error, entry),
                owner=self)
 
-    def _after_log_saved(self, ok, logs, title, count, err, warnings, last_err, entry=None):
+    def _after_log_saved(self, ok, logs, title, count, err, warnings, error, entry=None):
         if not ok:
             # worker 已把 kept 写入本地兜底，这里只确认本次批次确实落盘
             self._write_busy = False
@@ -1316,7 +1322,7 @@ class FlattenDialog(QDialog):
             self.on_sim()
             return
         self._apply_undo(logs)
-        self._finish_action(title, count, err, warnings, last_err)
+        self._finish_action(title, count, err, warnings, error)
 
     def _after_rollback(self, ok, data):
         if not ok:
@@ -1325,7 +1331,9 @@ class FlattenDialog(QDialog):
             self._status("回滚失败")
             QMessageBox.critical(self, "错误", "回滚失败：%s" % data)
             return
-        logs, moves, failed, warnings, last_err, unknown = data
+        logs = (data or {}).get("logs") or []
+        moves = (data or {}).get("moves")
+        result = (data or {}).get("write") or write_result()
         if moves is None:
             self._write_busy = False
             self._set_enabled(True)
@@ -1347,11 +1355,10 @@ class FlattenDialog(QDialog):
 
         self._status("正在保存撤销日志…")
         run_bg(save, lambda ok_log, kept: self._after_rollback_log_saved(
-                   ok_log, kept, moves, failed, warnings, last_err, unknown),
+                   ok_log, kept, moves, result),
                owner=self)
 
-    def _after_rollback_log_saved(self, ok, logs, moves, failed, warnings, last_err,
-                                  unknown=()):
+    def _after_rollback_log_saved(self, ok, logs, moves, result):
         if not ok:
             # worker 已把回滚状态写本地兜底，避免重启后重复回滚
             self._write_busy = False
@@ -1371,16 +1378,16 @@ class FlattenDialog(QDialog):
             return
         self._apply_undo(logs)
         # 结果未知的卡既不算成功也不算失败，单独提示，批次仍留在历史里可重试
-        failed_set = {int(x) for x in failed}
-        unknown_set = {int(x) for x in (unknown or [])} - failed_set
-        warnings = list(warnings or [])
+        failed_set = set(result["failed"])
+        unknown_set = set(result["unknown"]) - failed_set
+        warnings = list(result["warnings"])
         if unknown_set:
             warnings.append("有 %d 张卡回滚结果未知（连接异常），可稍后重试回滚核对。"
                             % len(unknown_set))
         self._finish_action("回滚", len(moves) - len(failed_set) - len(unknown_set),
-                            len(failed_set), warnings, last_err)
+                            len(failed_set), warnings, result["error"])
 
-    def _finish_action(self, title, count, err, warnings, last_err):
+    def _finish_action(self, title, count, err, warnings, error):
         self._write_busy = False
         self._set_enabled(True)
         detail = "，%d 张失败" % err if err else ""
@@ -1389,9 +1396,9 @@ class FlattenDialog(QDialog):
         lines = [head]
         for w in (warnings or []):
             lines.extend(["", str(w)])
-        if err and last_err:
-            lines.extend(["", str(last_err)])
-        if (warnings or (err and last_err)):
+        if err and error:
+            lines.extend(["", str(error)])
+        if (warnings or (err and error)):
             QMessageBox.warning(self, "完成", "\n".join(lines))
         else:
             QMessageBox.information(self, "完成", head)
