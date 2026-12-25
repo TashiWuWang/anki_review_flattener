@@ -250,13 +250,18 @@ def find(query):
 
 
 # ==================== 写卡：AnkiConnect 原生 setDueDate ====================
-def write_due(pairs, today):
+def write_due(pairs, today, suspended=None):
     """
     pairs: [(cardId, 绝对 due)]；按「相对今天的天数」分组，调用 AnkiConnect
     原生调度命令 setDueDate（一次可带一批同天到期的卡）。
 
-    返回 (failed_ids, warnings, last_err)：failed_ids 是真正没写成功的 card id，
-    调用方只把成功移动记入回滚日志；warnings 记录语义被改动的情况。
+    suspended: 写入前处于暂停状态的 card id 集合。setDueDate 会把暂停卡恢复成
+    激活状态（Anki 原生调度命令的行为，实测 queue -1 → 2），写完必须重新暂停，
+    否则用户只是想改到期日，却把这些卡放回了复习队列。
+
+    返回 (failed_ids, warnings, last_err, unknown_ids)：failed_ids 是确认没写成功的
+    card id；unknown_ids 是「请求失败但无法确定是否已写入」的卡（连接异常），
+    调用方必须把它们一并记进回滚日志，否则会出现改了却没有记录的卡。
 
     【为什么不用 setSpecificValueOfCard 写 due】
     Anki 26 + 新版 AnkiConnect 把 due/ivl/memory_state 列为 protected state，
@@ -269,16 +274,17 @@ def write_due(pairs, today):
     后续调度依据的是 memory_state，不使用当前 interval，因此记忆状态不受影响。
     """
     if not pairs:
-        return [], [], None
+        return [], [], None, []
+    sus = set(int(x) for x in (suspended or ()))
     buckets = {}
     for cid, due in pairs:
         r = int(due) - int(today)
         buckets.setdefault(r, []).append(int(cid))
 
-    failed_ids, warnings, last_err = [], [], None
+    failed_ids, unknown_ids, warnings, last_err = [], [], [], None
     total = sum(len(v) for v in buckets.values())
     for r, cids in sorted(buckets.items()):
-        # 负数天数（回滚到逾期）部分版本不接受；失败时退到 0（今天到期），但必须提示
+        # 负数天数（回滚到逾期）Anki 26 直接 InvalidInput，退到 0（今天到期）但必须提示
         candidates = [str(r)] if r >= 0 else [str(r), "0"]
         used_days, ok = None, False
         for days_str in candidates:
@@ -292,6 +298,14 @@ def write_due(pairs, today):
             if r < 0 and used_days == "0":
                 warnings.append("有 %d 张卡原本应逾期 %d 天，Anki 拒绝负天数，已改为今天到期。"
                                 % (len(cids), r))
+            # setDueDate 会把暂停卡恢复成激活卡，按写入前的状态补回去
+            restore = [c for c in cids if int(c) in sus]
+            if restore:
+                try:
+                    ac("suspend", cards=restore)
+                except Exception as e:
+                    warnings.append("有 %d 张暂停卡写入后恢复暂停失败，已回到复习队列：%s"
+                                    % (len(restore), e))
             continue
         # 老版 AnkiConnect 若没有 setDueDate，再尝试逐卡直接写字段。
         # multi 的子错误是隔离的，必须逐条看，不能只看外层 error。
@@ -302,17 +316,21 @@ def write_due(pairs, today):
         try:
             replies = ac("multi", actions=actions) or []
         except Exception as e:
+            # 整批请求失败：这些卡可能已经写进去了，不能当成功也不能当失败丢掉
             last_err = e
-            replies = []
+            unknown_ids.extend(int(c) for c in cids)
+            continue
         for cid, rep in zip(cids, replies):
             if not isinstance(rep, dict) or rep.get("error"):
                 failed_ids.append(int(cid))
         if len(replies) < len(cids):
             # 缺失的响应不能当成成功
-            failed_ids.extend(cids[len(replies):])
-    if failed_ids and len(failed_ids) == total and last_err:
-        raise RuntimeError("setDueDate 写入失败（%d 张）：%s" % (len(failed_ids), last_err))
-    return failed_ids, warnings, last_err
+            failed_ids.extend(int(c) for c in cids[len(replies):])
+    failed_set = set(failed_ids)
+    unknown = [c for c in dict.fromkeys(unknown_ids) if c not in failed_set]
+    if last_err and total and len(failed_set) >= total:
+        raise RuntimeError("setDueDate 写入失败（%d 张）：%s" % (len(failed_set), last_err))
+    return sorted(failed_set), warnings, last_err, unknown
 
 
 # ==================== 保留率 / 范围 / 配额 ====================
@@ -450,7 +468,7 @@ def calibrate_today(anchor_date=None):
                 pi = ac("cardsInfo", cards=[int(got[0])])
             except Exception:
                 continue
-            if pi and "due" in pi[0]:
+            if pi and isinstance(pi[0], dict) and "due" in pi[0]:
                 today = int(pi[0]["due"]) - r
                 _ANCHOR_DATE = anchor_date if anchor_date is not None else datetime.now().date()
                 _ANCHOR_DAY = today
@@ -459,9 +477,9 @@ def calibrate_today(anchor_date=None):
 
 
 def compute_plan(root, days, include_suspended=False, today=None, anchor_date=None):
-    clause = (' deck:"%s"' % root.replace('"', '\\"')) if root else ""
-    if not include_suspended:
-        clause += " -is:suspended -is:buried"
+    deck_clause = (' deck:"%s"' % root.replace('"', '\\"')) if root else ""
+    # 未勾选「包含暂停卡」时一并排除暂停 / 埋藏
+    clause = deck_clause if include_suspended else deck_clause + " -is:suspended -is:buried"
 
     # 自动决定窗口起点：今天还有到期/逾期任务就从今天排，全部完成则从明天排。
     # Anki 复习完的卡 due 会移到未来，因此 prop:due<=0 查到的就是今天尚未完成的任务。
@@ -473,7 +491,8 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
     diag = {"query": "", "found": 0, "overdue": 0,
             "in_window": 0, "out_of_range": 0, "out_ids": [], "today": None,
             "pending_today": pending_today, "reviews_ok": True, "state_ok": True,
-            "deck_count": 0}
+            "deck_count": 0, "non_review": 0, "susp_found": 0,
+            "susp_out": 0, "suspended_ok": True}
 
     # 一次范围查询把「逾期(负数) + 今天 + 窗口内未来」全部拿回。
     # deck:"A" 在 Anki 搜索里本来就匹配 A 及所有层级的子牌组，
@@ -481,25 +500,42 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
     query = "is:review prop:due<=%d%s" % (end_r, clause)
     diag["query"] = query
     ids = find(query)
-    diag["found"] = len(ids)
+    # 暂停卡（queue=-1）不参与 prop:due 筛选（实测：is:suspended 的卡永远匹配不到
+    # prop:due），勾选「包含暂停卡」时必须单独查一次，再按 due 在 Python 里过滤。
+    # 埋藏卡不在此列：写 due 会让 Anki 解除埋藏，而 AnkiConnect 没有恢复埋藏的
+    # 命令，无法还原，因此仍然排除。
+    susp_ids = set()
+    if include_suspended:
+        try:
+            susp_ids = {int(x) for x in find("is:suspended%s" % deck_clause)}
+        except Exception:
+            diag["suspended_ok"] = False
+        diag["susp_found"] = len(susp_ids)
+    all_ids = list(dict.fromkeys(list(ids) + sorted(susp_ids - set(ids))))
+    diag["found"] = len(all_ids)
     anchor_date = effective_anchor(today, anchor_date)
 
     empty = {"moves": [], "old_c": [0] * days, "new_c": [0] * days,
              "overdue": 0, "total": 0, "start_r": start_r,
              "today": today, "anchor_date": anchor_date, "diag": diag, "snap": {},
              "deck_rows": {}}
-    if not ids:
+    if not all_ids:
         diag["today"] = today
         return empty
 
     infos = {}
-    for part in chunks(ids, CHUNK_SIZE):
-        infos.update({int(i["cardId"]): i for i in (ac("cardsInfo", cards=part) or [])})
+    for part in chunks(all_ids, CHUNK_SIZE):
+        for info in (ac("cardsInfo", cards=part) or []):
+            # 卡片在查询与读取之间被删除时 AnkiConnect 会返回空对象，不能当异常
+            if isinstance(info, dict) and info.get("cardId") is not None:
+                infos[int(info["cardId"])] = info
+    if not infos:
+        raise RuntimeError("cardsInfo 没有返回任何卡片信息，请确认卡片仍然存在。")
     if not any("due" in i for i in infos.values()):
         raise RuntimeError("cardsInfo 未返回 due 字段，请升级 Anki-Connect。")
     reviews = {}
     try:
-        for part in chunks(ids, CHUNK_SIZE):
+        for part in chunks(all_ids, CHUNK_SIZE):
             reviews.update(ac("getReviewsOfCards", cards=[str(i) for i in part]) or {})
     except Exception:
         reviews = {}
@@ -524,22 +560,38 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
 
     cards, old_c, overdue = [], [0] * days, 0
     snap, deck_rows = {}, {}
-    for cid in ids:
+    for cid in all_ids:
         i = infos.get(cid)
         if not i or "due" not in i:
-            continue
-        due = int(i["due"])
-        r_old = due - today
-        if r_old > end_r:                 # 理论上查询已排除；出现即说明 today 标定偏了
-            diag["out_of_range"] += 1
-            diag["out_ids"].append(cid)
             continue
         try:
             queue = int(i.get("queue") or 0)
         except (TypeError, ValueError):
             queue = 0
+        if cid in susp_ids:
+            # 补充查询来的暂停卡：只收复习类型（type=2），且必须仍处于暂停状态；
+            # 暂停的新卡 / 学习卡 due 是位置或时间戳，按天解释会写坏数据。
+            try:
+                ctype = int(i["type"]) if i.get("type") is not None else 0
+            except (TypeError, ValueError):
+                ctype = 0
+            if ctype != 2:
+                diag["non_review"] += 1
+                continue
+            if queue != -1:
+                continue          # 查询后已被取消暂停，交给下一轮模拟
+        due = int(i["due"])
+        r_old = due - today
+        if r_old > end_r:
+            if cid in susp_ids:
+                diag["susp_out"] += 1    # 暂停卡补充查询本来就不带范围过滤
+                continue
+            # 激活卡的查询已带 prop:due<=end_r；出现即说明 today 标定偏了
+            diag["out_of_range"] += 1
+            diag["out_ids"].append(cid)
+            continue
         is_blocked = queue < 0 or cid in blocked
-        snap[cid] = {"due": due, "blocked": is_blocked}
+        snap[cid] = {"due": due, "blocked": is_blocked, "suspended": queue == -1}
         rev = reviews.get(str(cid)) or reviews.get(cid) or []
         deck_name = str(i.get("deckName") or "") or "(未分组)"
         deck1 = first_level_deck(deck_name, root)
@@ -627,6 +679,9 @@ class FlattenDialog(QDialog):
         self._closed = False
         self._write_busy = False
         self._settings_dirty = False
+        self._settings_rev = 0        # 每次参数变化 +1，用于判断写盘期间是否有新改动
+        self._save_inflight = False   # 同一时刻只允许一次设置写入，避免乱序落地
+        self._save_evt = None         # 在途写入的完成信号，关窗时要把顺序排清楚
         self._save_seq = 0
         self._decks = {}
         self._logs = []
@@ -769,6 +824,8 @@ class FlattenDialog(QDialog):
                 self.combo_deck.addItem(
                     "    " * (deck_level(name) - 1) + name.split("::")[-1], name)
         if self._deck_id is not None:
+            # 右键菜单带进来的牌组只在打开时生效一次：匹配成功就清空，
+            # 否则后续改「牌组深度」重建下拉时，会把用户手动选的牌组强行改回原牌组
             for name, did in decks.items():
                 if not isinstance(name, str):
                     continue
@@ -778,6 +835,7 @@ class FlattenDialog(QDialog):
                     match = False
                 if match:
                     target = name
+                    self._deck_id = None   # 只消费一次；匹配失败则保留，等下次重建再试
                     break
         # 深层牌组即使超出显示深度，也必须留在下拉里，否则选中项会被悄悄换掉
         if target and self.combo_deck.findData(target) < 0:
@@ -811,8 +869,12 @@ class FlattenDialog(QDialog):
             self.combo_undo.setCurrentIndex(i)
 
     # ---------- 参数变化 ----------
-    def _changed(self, resim=True):
+    def _changed(self, *args, resim=True):
+        # Qt 的信号（valueChanged / currentIndexChanged / stateChanged）会附带
+        # int/str 作为第一个位置参数；这里的 resim 只能由本类自己用关键字传，
+        # 否则「取消勾选」「切回索引 0」这类回调会把 resim 覆盖成 0，导致不重算。
         # 只标记脏数据；真正写盘在防抖定时器里做，避免 SpinBox 连点产生多次写入。
+        self._settings_rev += 1
         self._settings_dirty = True
         self._save_timer.stop(); self._save_timer.start(300)
         if resim:
@@ -821,23 +883,43 @@ class FlattenDialog(QDialog):
     def _save_settings_debounced(self):
         if not self._settings_dirty:
             return
+        if self._save_inflight:
+            # 已有写入在途：等它落地后由 done() 再排一次，避免旧值覆盖新值
+            return
         self._settings_dirty = False
+        rev = self._settings_rev
         payload = self._snapshot()  # 必须在主线程取值，worker 不碰 Qt 对象
         self._save_seq += 1
         seq = self._save_seq
+        self._save_inflight = True
+        evt = threading.Event()
+        self._save_evt = evt
+
+        def job():
+            try:
+                save_json(F_SETTINGS, payload)
+            finally:
+                evt.set()          # 关窗时靠它判断「在途写入已落地」
 
         def done(ok, err):
             # 过期写入的结果一律忽略，旧失败回调不能把新写入成功后的干净标记重新弄脏
-            if seq != self._save_seq or not owner_alive(self):
+            if not owner_alive(self):
+                return
+            self._save_inflight = False
+            if seq != self._save_seq:
                 return
             if not ok:
-                # 写失败要恢复脏标记，关窗时才能同步重试，否则这次改动直接丢
+                # 写失败要恢复脏标记，关窗时才能同步重试，否则这次改动直接丢。
+                # 不自动重排定时器：AnkiConnect 断线时避免每 300ms 反复失败刷状态栏。
                 self._settings_dirty = True
                 self._status("设置保存失败：%s" % err)
-            else:
-                self._settings_dirty = False
+                return
+            if rev != self._settings_rev:
+                # 写盘期间用户又改了参数：这些改动还没落盘，必须重新排一次
+                self._settings_dirty = True
+                self._save_timer.stop(); self._save_timer.start(300)
 
-        run_bg(lambda: save_json(F_SETTINGS, payload), done, owner=self)
+        run_bg(job, done, owner=self)
 
     def _on_history(self):
         # 保留批次数改变后立即刷新撤销下拉，不等下次写入/回滚
@@ -996,6 +1078,14 @@ class FlattenDialog(QDialog):
             notes.append("保留率读取失败，已按默认顺序排期；可重试连接后重新模拟。")
         if d.get("state_ok") is False:
             notes.append("暂停/埋藏状态探测失败，写入前无法核对该项变化。")
+        # prop:due 不返回暂停卡，勾选「包含暂停卡」时靠额外的 is:suspended 查询补齐
+        susp_in = sum(1 for v in (r.get("snap") or {}).values()
+                      if isinstance(v, dict) and v.get("suspended"))
+        if d.get("suspended_ok") is False:
+            notes.append("暂停卡查询失败，本次只展平未暂停的卡。")
+        elif susp_in:
+            notes.append("含 %d 张暂停卡，写入后会自动恢复暂停（埋藏卡无法还原，仍不纳入）。"
+                         % susp_in)
         if d["out_of_range"]:
             ids = d.get("out_ids") or []
             notes.append("越界 %d 张（查询后到期日变化或今天标定偏移）：%s%s" %
@@ -1004,11 +1094,16 @@ class FlattenDialog(QDialog):
         if d["found"] == 0:
             notes.append("查询为空：%s" % d["query"])
         if d["found"] != r["total"]:
-            # 差异有两个来源：超出窗口的卡、真正缺少 due 的卡，别混为一谈
-            missing_due = max(0, d["found"] - d["out_of_range"] - r["total"])
+            # 差异来源：超出窗口的卡、补充查询的非复习/超窗口暂停卡、真正缺少 due 的卡
+            missing_due = max(0, d["found"] - d["out_of_range"] - r["total"]
+                              - d.get("non_review", 0) - d.get("susp_out", 0))
             reasons = []
             if d["out_of_range"]:
                 reasons.append("%d 张超出窗口" % d["out_of_range"])
+            if d.get("non_review"):
+                reasons.append("%d 张非复习卡" % d["non_review"])
+            if d.get("susp_out"):
+                reasons.append("%d 张暂停卡超出窗口" % d["susp_out"])
             if missing_due:
                 reasons.append("%d 张缺少 due 字段" % missing_due)
             notes.append("查到 %d 张，实际纳入 %d 张（%s）"
@@ -1043,6 +1138,9 @@ class FlattenDialog(QDialog):
         if plan_today is None:
             QMessageBox.critical(self, "错误", "无法标定今天，请重新模拟后再应用。")
             return
+        # 模拟时处于暂停状态的卡写完要补回暂停（setDueDate 会把它们放回复习队列）
+        suspended = [int(c) for c, _, _ in moves
+                     if (snap.get(c) or snap.get(str(c)) or {}).get("suspended")]
         # 主线程读当前 Anki 日界（后台不能碰 mw.col），读不到再让后台回退探测
         now_hint, anchor_hint = anki_day_info()
 
@@ -1060,6 +1158,9 @@ class FlattenDialog(QDialog):
             current, blocked_now = {}, set()
             for part in chunks(ids, CHUNK_SIZE):
                 for info in (ac("cardsInfo", cards=part) or []):
+                    # 已删除的卡返回空对象：跳过即可，后面按「不存在」拦截
+                    if not isinstance(info, dict) or info.get("cardId") is None:
+                        continue
                     cid = int(info["cardId"])
                     if "due" in info:
                         current[cid] = int(info["due"])
@@ -1084,12 +1185,13 @@ class FlattenDialog(QDialog):
                 raise RuntimeError(
                     "有 %d 张卡到期日已变化、%d 张卡已不存在、%d 张卡暂停/埋藏状态已变化，"
                     "请重新模拟后再应用。" % (len(stale), len(missing), len(state_changed)))
-            return write_due([(c, n) for c, _, n in moves], now)
+            return write_due([(c, n) for c, _, n in moves], now, suspended)
 
         self._write_busy = True
         self._set_enabled(False)
         self._status("正在写入 %d 张卡…" % len(moves))
-        run_bg(apply_moves, lambda ok, result: self._after_write(ok, result, moves, "应用"),
+        run_bg(apply_moves,
+               lambda ok, result: self._after_write(ok, result, moves, "应用", suspended),
                owner=self)
 
     def on_undo(self):
@@ -1113,7 +1215,7 @@ class FlattenDialog(QDialog):
                 if e.get("id") == bid and not e.get("rolled_back"):
                     moves = e.get("moves", [])
                     if not isinstance(moves, list) or not moves:
-                        return logs, None, [], [], None
+                        return logs, None, [], [], None, []
                     if not all(isinstance(m, (list, tuple)) and len(m) >= 2
                                for m in moves):
                         raise RuntimeError("该批次记录损坏，无法安全回滚。")
@@ -1122,34 +1224,44 @@ class FlattenDialog(QDialog):
                     today = today_hint if today_hint is not None else calibrate_today(anchor_hint)
                     if today is None:
                         raise RuntimeError("回滚时无法标定今天。")
-                    failed, warnings, last_err = write_due(
-                        [(m[0], m[1]) for m in moves], today)
-                    e["rollback_failed"] = [int(x) for x in failed]
-                    # 有失败就留在撤销历史里允许重试；全成功才标记已回滚
-                    if not failed:
+                    sus = e.get("suspended")
+                    sus = sus if isinstance(sus, list) else []
+                    failed, warnings, last_err, unknown = write_due(
+                        [(m[0], m[1]) for m in moves], today, sus)
+                    stuck = sorted({int(x) for x in failed} | {int(x) for x in unknown})
+                    e["rollback_failed"] = stuck
+                    # 有失败或结果未知就留在撤销历史里允许重试；全成功才标记已回滚
+                    if not stuck:
                         e["rolled_back"] = True
-                    return logs, moves, failed, warnings, last_err
-            return logs, None, [], [], None
+                    return logs, moves, failed, warnings, last_err, unknown
+            return logs, None, [], [], None, []
 
         self._write_busy = True
         self._set_enabled(False)
         self._status("正在回滚…")
         run_bg(load_and_rollback, self._after_rollback, owner=self)
 
-    def _after_write(self, ok, result, moves, title):
+    def _after_write(self, ok, result, moves, title, suspended=()):
         if not ok:
             self._write_busy = False
             self._set_enabled(True)
             self._status("写入失败")
             QMessageBox.critical(self, "错误", "写入失败：%s" % result)
             return
-        failed, warnings, last_err = result
+        failed, warnings, last_err, unknown = result
+        warnings = list(warnings or [])
         failed_set = set(int(x) for x in failed)
+        unknown_set = set(int(x) for x in unknown) - failed_set
+        # 结果未知的卡可能已经写进去了，必须记进回滚日志；失败卡确定没动过
         success = [m for m in moves if int(m[0]) not in failed_set]
         err = len(failed_set)
         if not success:
             self._finish_action(title, 0, err, warnings, last_err)
             return
+        if unknown_set:
+            warnings.append("有 %d 张卡写入结果未知（连接异常），已一并记入撤销日志，可回滚核对。"
+                            % len(unknown_set))
+        success_ids = {int(m[0]) for m in success}
 
         # 微秒 + 序号，避免同一秒连续应用时批次 id 撞车
         global _batch_seq
@@ -1159,7 +1271,9 @@ class FlattenDialog(QDialog):
         entry = {"id": batch_id,
                  "time": datetime.now().isoformat(),
                  "moves": [list(m) for m in success],
-                 "failed": [int(x) for x in failed],
+                 "failed": sorted(failed_set),
+                 "unknown": sorted(unknown_set),
+                 "suspended": [int(c) for c in suspended if int(c) in success_ids],
                  "rolled_back": False}
         limit = self._history_limit()
 
@@ -1179,7 +1293,8 @@ class FlattenDialog(QDialog):
 
         self._status("正在保存撤销日志…")
         run_bg(save, lambda ok_log, logs: self._after_log_saved(
-                   ok_log, logs, title, len(success), err, warnings, last_err, entry),
+                   ok_log, logs, title, len(success) - len(unknown_set), err,
+                   warnings, last_err, entry),
                owner=self)
 
     def _after_log_saved(self, ok, logs, title, count, err, warnings, last_err, entry=None):
@@ -1210,7 +1325,7 @@ class FlattenDialog(QDialog):
             self._status("回滚失败")
             QMessageBox.critical(self, "错误", "回滚失败：%s" % data)
             return
-        logs, moves, failed, warnings, last_err = data
+        logs, moves, failed, warnings, last_err, unknown = data
         if moves is None:
             self._write_busy = False
             self._set_enabled(True)
@@ -1232,10 +1347,11 @@ class FlattenDialog(QDialog):
 
         self._status("正在保存撤销日志…")
         run_bg(save, lambda ok_log, kept: self._after_rollback_log_saved(
-                   ok_log, kept, moves, failed, warnings, last_err),
+                   ok_log, kept, moves, failed, warnings, last_err, unknown),
                owner=self)
 
-    def _after_rollback_log_saved(self, ok, logs, moves, failed, warnings, last_err):
+    def _after_rollback_log_saved(self, ok, logs, moves, failed, warnings, last_err,
+                                  unknown=()):
         if not ok:
             # worker 已把回滚状态写本地兜底，避免重启后重复回滚
             self._write_busy = False
@@ -1254,7 +1370,15 @@ class FlattenDialog(QDialog):
             self.on_sim()
             return
         self._apply_undo(logs)
-        self._finish_action("回滚", len(moves) - len(failed), len(failed), warnings, last_err)
+        # 结果未知的卡既不算成功也不算失败，单独提示，批次仍留在历史里可重试
+        failed_set = {int(x) for x in failed}
+        unknown_set = {int(x) for x in (unknown or [])} - failed_set
+        warnings = list(warnings or [])
+        if unknown_set:
+            warnings.append("有 %d 张卡回滚结果未知（连接异常），可稍后重试回滚核对。"
+                            % len(unknown_set))
+        self._finish_action("回滚", len(moves) - len(failed_set) - len(unknown_set),
+                            len(failed_set), warnings, last_err)
 
     def _finish_action(self, title, count, err, warnings, last_err):
         self._write_busy = False
@@ -1294,6 +1418,10 @@ class FlattenDialog(QDialog):
             try:
                 # 不超过用户配置的全局超时，避免关窗反而等更久
                 timeout = min(CLOSE_SAVE_TIMEOUT, max(1, REQUEST_TIMEOUT))
+                # 在途写入可能还带着旧参数：先等它落地，再写最新快照，否则旧值会覆盖新值
+                evt = getattr(self, "_save_evt", None)
+                if evt is not None and not evt.is_set():
+                    evt.wait(timeout)
                 save_json(F_SETTINGS, payload, timeout=timeout)
             except Exception:
                 pass
