@@ -21,7 +21,7 @@ Anki 插件：按 FSRS 保留率把未来 N 天的复习卡双向展平（削峰
 ## 环境
 
 - Anki，且已安装 AnkiConnect 插件
-- 插件版本：`2.0.2`
+- 插件版本：`2.0.3`
 - AnkiConnect 端口、分批大小、请求超时、历史批次默认值 / 上限可在 `config.json` 修改
   （默认 `8765` / `200` / `15` 秒 / `10` 批 / `100` 批）
 
@@ -45,6 +45,16 @@ Anki 插件：按 FSRS 保留率把未来 N 天的复习卡双向展平（削峰
 8. 若启动时提示连不上 Anki-Connect，确认插件已启用后点「重试连接」；改过端口的话同步修改 `config.json`。
 
 批量写入前建议先备份 Anki 集合，尤其是卡片量很大的牌组。
+
+## 测试
+
+仓库自带桩件测试，不需要安装 Anki，也不会访问真实集合（`ac` 在加载时被换成抛错哨兵，测试里必须显式注入假实现）：
+
+```
+python tests/test_flattener.py      # 也可 pytest tests
+```
+
+覆盖：默认 / 含暂停两类范围、负天数降级、写入结果未知、`cardsInfo` 空对象、仅暂停卡、写入→回滚往返、日志落盘兜底、Qt 信号参数、设置写盘串行化、右键牌组只生效一次。测试不打进 `.ankiaddon`。
 
 ## 实现说明
 
@@ -91,6 +101,7 @@ Anki 插件：按 FSRS 保留率把未来 N 天的复习卡双向展平（削峰
 - **格式化**：只用 `%` 风格，不用 f-string；行宽上限 100 字符；4 空格缩进，JSON 2 空格。
 - **文本文件**：UTF-8 无 BOM、LF 换行、无行尾空白、末尾留一个换行（`meta.json` 例外：Anki 会自行重写该文件）。
 - **版本**：`manifest.json`、`meta.json`、本 README 的版本号三处必须一致，`mod` 用发布时刻的时间戳。
+- **测试**：桩件测试放 `tests/`，不打进 `.ankiaddon`；断言必须能失败，不用 `len(...) >= 0` 这类恒真写法。
 - **配置分层**：`config.json`（随插件分发、改后重启生效）只放 AnkiConnect 传输层参数（端口 / 分批 / 超时）与历史批次默认值与上限；用户在窗口里改的参数存 `_review_flattener_settings.json`，经 media 保存随集合同步。
 
 ## 许可
@@ -105,3 +116,4 @@ Anki 插件：按 FSRS 保留率把未来 N 天的复习卡双向展平（削峰
 - `config.json`：AnkiConnect 端口、分批大小、请求超时、历史批次默认值与上限
 - `manifest.json` / `meta.json`：Anki 插件元数据
 - `.gitattributes` / `.editorconfig`：仓库文本约定（LF、UTF-8、缩进）
+- `tests/test_flattener.py`：桩件测试（不打包）

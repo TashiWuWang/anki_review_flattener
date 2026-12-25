@@ -228,6 +228,24 @@ def save_local_logs(logs):
     return None
 
 
+def local_log_path():
+    """兜底日志的首选路径，用于失败提示里告诉用户文件在哪。"""
+    return _local_paths(F_LOG_LOCAL)[0]
+
+
+def persist_logs(kept):
+    """落盘撤销日志：主日志优先，失败先写本地兜底再抛出，成功后清空兜底。"""
+    try:
+        save_json(F_LOG, kept)
+    except Exception:
+        # 回调拿不到 kept（失败时 val 是异常），必须在 worker 里就地兜底
+        save_local_logs(kept)
+        raise
+    # 主日志已包含本地兜底的全部批次，成功后清空本地，避免重启后重复
+    save_local_logs([])
+    return kept
+
+
 def load_all_logs():
     """主日志 + 本地兜底合并，按 id 去重；主日志优先，避免重复显示同一批次。"""
     main = load_json(F_LOG, [])
@@ -720,7 +738,7 @@ class FlattenDialog(QDialog):
 
         checks = QHBoxLayout()
         self.chk_changes = QCheckBox("仅显示有变化的日期")
-        self.chk_include = QCheckBox("包含暂停 / 埋藏卡（默认排除）")
+        self.chk_include = QCheckBox("包含暂停卡（埋藏卡始终排除）")
         checks.addWidget(self.chk_changes)
         checks.addWidget(self.chk_include)
         lay.addLayout(checks)
@@ -1146,7 +1164,7 @@ class FlattenDialog(QDialog):
             return
         # 模拟时处于暂停状态的卡写完要补回暂停（setDueDate 会把它们放回复习队列）
         suspended = [int(c) for c, _, _ in moves
-                     if (snap.get(c) or snap.get(str(c)) or {}).get("suspended")]
+                     if (snap.get(c) or {}).get("suspended")]
         # 主线程读当前 Anki 日界（后台不能碰 mw.col），读不到再让后台回退探测
         now_hint, anchor_hint = anki_day_info()
 
@@ -1184,7 +1202,7 @@ class FlattenDialog(QDialog):
             missing = [c for c in ids if c not in current]
             state_changed = []
             for c, _, _ in moves:
-                old_state = snap.get(c) or snap.get(str(c)) or {}
+                old_state = snap.get(c) or {}
                 if bool(old_state.get("blocked")) != (c in blocked_now):
                     state_changed.append(c)
             if stale or missing or state_changed:
@@ -1286,16 +1304,7 @@ class FlattenDialog(QDialog):
         def save():
             cur = load_all_logs()
             cur.append(entry)
-            kept = cur[-limit:]
-            try:
-                save_json(F_LOG, kept)
-            except Exception:
-                # 回调拿不到 kept（失败时 val 是异常），必须在 worker 里就地兜底
-                save_local_logs(kept)
-                raise
-            # 主日志已包含本地兜底的全部批次，成功后清空本地，避免重启后重复
-            save_local_logs([])
-            return kept
+            return persist_logs(cur[-limit:])
 
         self._status("正在保存撤销日志…")
         run_bg(save, lambda ok_log, logs: self._after_log_saved(
@@ -1308,7 +1317,7 @@ class FlattenDialog(QDialog):
             # worker 已把 kept 写入本地兜底，这里只确认本次批次确实落盘
             self._write_busy = False
             self._set_enabled(True)
-            path = _local_paths(F_LOG_LOCAL)[0]
+            path = local_log_path()
             saved = (isinstance(entry, dict) and any(
                 isinstance(e, dict) and e.get("id") == entry.get("id")
                 for e in load_local_logs()))
@@ -1342,19 +1351,10 @@ class FlattenDialog(QDialog):
             return
         limit = self._history_limit()
 
-        def save():
-            kept = logs[-limit:]
-            try:
-                save_json(F_LOG, kept)
-            except Exception:
-                # 回滚状态必须落本地，否则重启后批次仍显示未回滚，会被重复回滚
-                save_local_logs(kept)
-                raise
-            save_local_logs([])
-            return kept
-
         self._status("正在保存撤销日志…")
-        run_bg(save, lambda ok_log, kept: self._after_rollback_log_saved(
+        # 回滚状态必须落本地，否则重启后批次仍显示未回滚，会被重复回滚
+        run_bg(lambda: persist_logs(logs[-limit:]),
+               lambda ok_log, kept: self._after_rollback_log_saved(
                    ok_log, kept, moves, result),
                owner=self)
 
@@ -1363,7 +1363,7 @@ class FlattenDialog(QDialog):
             # worker 已把回滚状态写本地兜底，避免重启后重复回滚
             self._write_busy = False
             self._set_enabled(True)
-            path = _local_paths(F_LOG_LOCAL)[0]
+            path = local_log_path()
             local = load_local_logs()
             saved = any(isinstance(e, dict) and e.get("rolled_back")
                         for e in local)
