@@ -50,6 +50,7 @@ POLL_MS = 20
 DEFAULTS = {"window_days": 7, "deck_depth": 1, "target_deck": "",
             "only_changes": True, "include_suspended": False,
             "daily_cap": 30, "auto_by_cards": False,
+            "auto_start": False,        # 启动时自动弹窗（确认后才写卡）
             "history_limit": HISTORY_LIMIT_DEFAULT}
 CARDS_PER_DAY_MIN = 1
 CARDS_PER_DAY_MAX = 1000
@@ -117,6 +118,7 @@ def sanitize_settings(raw):
     s["only_changes"] = as_bool(raw.get("only_changes"), s["only_changes"])
     s["include_suspended"] = as_bool(raw.get("include_suspended"), s["include_suspended"])
     s["auto_by_cards"] = as_bool(raw.get("auto_by_cards"), s["auto_by_cards"])
+    s["auto_start"] = as_bool(raw.get("auto_start"), s["auto_start"])
     # daily_cards 是 2.1.0 里的旧键名，语义同为「每日张数上限」，读到即迁移
     s["daily_cap"] = as_int(raw.get("daily_cap", raw.get("daily_cards")),
                             s["daily_cap"], CARDS_PER_DAY_MIN, CARDS_PER_DAY_MAX)
@@ -742,11 +744,13 @@ class _WrapDelegate(QStyledItemDelegate):
 
 # ==================== 对话框 ====================
 class FlattenDialog(QDialog):
-    def __init__(self, parent, deck_id=None):
+    def __init__(self, parent, deck_id=None, auto=False):
         super().__init__(parent)
         self.setWindowTitle("复习量展平器")
         self.resize(560, 600)
         self._deck_id = deck_id
+        self._auto_confirm = bool(auto)   # 启动自动拉起：算出方案后先问一次
+        self._apply_source = "manual"     # 写撤销日志时标记来源
         self._moves, self._last = [], None
         self._closed = False
         self._write_busy = False
@@ -815,7 +819,15 @@ class FlattenDialog(QDialog):
             checks.addWidget(w)
         checks.addStretch(1)
         lay.addLayout(checks)
-        self._sync_auto_state()      # 未勾选展平时上限框先置灰，等设置读回来再校正
+
+        # 启动自动展平单独一行：这是启动行为，和上面的排期参数不是一类
+        starts = QHBoxLayout()
+        self.chk_start = QCheckBox("启动时自动展平（弹窗确认后执行）")
+        self.chk_start.setToolTip("每次启动 Anki 后自动算一次方案并弹窗询问，确认才写卡；"
+                                 "需同时勾选「超上限即展平」。写入记入撤销历史，可随时回滚。")
+        starts.addWidget(self.chk_start)
+        starts.addStretch(1)
+        lay.addLayout(starts)
 
         row = QHBoxLayout()
         self.btn_sim = QPushButton("模拟展平")
@@ -845,7 +857,8 @@ class FlattenDialog(QDialog):
         lay.addWidget(self.lbl_status)
 
         self.btn_sim.clicked.connect(self.on_sim)
-        self.btn_apply.clicked.connect(self.on_apply)
+        # clicked 会附带 checked(bool)：这里用 lambda 收住，避免被当成 on_apply 的参数
+        self.btn_apply.clicked.connect(lambda: self.on_apply())
         self.btn_undo.clicked.connect(self.on_undo)
         self.btn_retry.clicked.connect(self._retry_init)
         self.spin_days.valueChanged.connect(self._changed)
@@ -856,6 +869,8 @@ class FlattenDialog(QDialog):
         self.chk_auto.stateChanged.connect(self._on_auto)
         self.spin_history.valueChanged.connect(self._on_history)
         self.chk_changes.stateChanged.connect(self._on_changes_toggle)
+        # 启动自动展平只影响下次启动，改它不用重算方案
+        self.chk_start.stateChanged.connect(lambda *_: self._changed(resim=False))
         self._sync_auto_state()
 
         self._sim_timer = QTimer(self); self._sim_timer.setSingleShot(True)
@@ -895,7 +910,8 @@ class FlattenDialog(QDialog):
         s = sanitize_settings(settings)
         self._decks = decks if isinstance(decks, dict) else {}
         block = [self.spin_days, self.spin_cards, self.spin_depth, self.spin_history,
-                 self.combo_deck, self.chk_changes, self.chk_include, self.chk_auto]
+                 self.combo_deck, self.chk_changes, self.chk_include, self.chk_auto,
+                 self.chk_start]
         for w in block:
             w.blockSignals(True)
         self.spin_days.setValue(s["window_days"])
@@ -906,6 +922,7 @@ class FlattenDialog(QDialog):
         self.chk_changes.setChecked(s["only_changes"])
         self.chk_include.setChecked(s["include_suspended"])
         self.chk_auto.setChecked(s["auto_by_cards"])
+        self.chk_start.setChecked(s["auto_start"])
         self._sync_auto_state()
         self._apply_decks(self._decks, s["target_deck"])
         for w in block:
@@ -966,8 +983,9 @@ class FlattenDialog(QDialog):
             d = str(e.get("time", "")).split("T")[0]
             moves = e.get("moves", [])
             count = len(moves) if isinstance(moves, list) else 0
-            self.combo_undo.addItem("%s (%s) | 移动 %d 张" %
-                                    (e.get("id", ""), d, count))
+            tag = "自动" if e.get("source") == "auto" else "手动"
+            self.combo_undo.addItem("%s (%s) | %s · 移动 %d 张" %
+                                    (e.get("id", ""), d, tag, count))
         i = self.combo_undo.findText(cur)
         if i > 0:
             self.combo_undo.setCurrentIndex(i)
@@ -1077,6 +1095,7 @@ class FlattenDialog(QDialog):
                 "include_suspended": self.chk_include.isChecked(),
                 "daily_cap": self._cards_per_day(),
                 "auto_by_cards": self.chk_auto.isChecked(),
+                "auto_start": self.chk_start.isChecked(),
                 "history_limit": self._history_limit()}
 
     # ---------- 模拟 ----------
@@ -1119,6 +1138,34 @@ class FlattenDialog(QDialog):
             % (d.get("pending_today", 0), "今天" if r["start_r"] == 0 else "明天",
                d["found"], d["in_window"], d["overdue"],
                r["total"], len(r["moves"]), tail))
+        if self._auto_confirm:
+            # 启动自动拉起时只问一次：确认后走同一条写入链路（含撤销日志）
+            self._auto_confirm = False
+            QTimer.singleShot(0, self._ask_auto_apply)
+
+    def _ask_auto_apply(self):
+        """启动自动展平：先确认再写卡；没有需要调整的卡就直接说明并关窗。"""
+        r = self._last or {}
+        moves = r.get("moves") or []
+        if not moves:
+            self._status("今日无需展平")
+            QMessageBox.information(self, "今日无需展平",
+                                    "没有卡片超过每日上限，未做任何改动。")
+            self.close()
+            return
+        cap = r.get("cards_per_day")
+        head = "今天有 %d 张卡的复习量需要展平" % len(moves)
+        if cap:
+            head += "（每日上限 %d 张）" % int(cap)
+        if QMessageBox.question(
+                self, "启动自动展平",
+                head + "。\n\n确认后立即写入到期日，批次记入「撤销历史」，可随时回滚；"
+                       "取消则保留窗口，你可以自己看方案再决定。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        ) == QMessageBox.StandardButton.Yes:
+            self.on_apply(confirm=False)
+        else:
+            self._status("已跳过自动展平，可检查方案后手动应用")
 
     def _render_last(self):
         if self._last:
@@ -1263,10 +1310,12 @@ class FlattenDialog(QDialog):
             self.table.resizeRowToContents(row)
 
     # ---------- 应用 / 回滚（写卡期间禁用按钮，主线程不阻塞） ----------
-    def on_apply(self):
+    def on_apply(self, *args, confirm=True):
+        # clicked 会传 checked；confirm 只由本类用关键字传，自动展平会传 False
+        # （确认已经在上一步的对话里做过）
         if not self._moves:
             QMessageBox.information(self, "提示", "没有需要调整的卡片。"); return
-        if QMessageBox.question(
+        if confirm and QMessageBox.question(
                 self, "确认",
                 "确定修改 %d 张卡的到期日吗？\n\n"
                 "写入走 Anki 原生「设置到期日」；FSRS 开启时 Anki 会自行同步调整卡片间隔，"
@@ -1274,6 +1323,7 @@ class FlattenDialog(QDialog):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         ) != QMessageBox.StandardButton.Yes:
             return
+        self._apply_source = "manual" if confirm else "auto"
         moves = list(self._moves)
         plan_today = self._last.get("today") if self._last else None
         snap = (self._last.get("snap") or {}) if self._last else {}
@@ -1416,6 +1466,7 @@ class FlattenDialog(QDialog):
                  "failed": sorted(failed_set),
                  "unknown": sorted(unknown_set),
                  "suspended": [int(c) for c in suspended if int(c) in success_ids],
+                 "source": self._apply_source,
                  "rolled_back": False}
         limit = self._history_limit()
 
@@ -1554,11 +1605,60 @@ class FlattenDialog(QDialog):
 
 
 # ==================== 菜单 ====================
-def _open(parent=None, deck_id=None):
+def _open(parent=None, deck_id=None, auto=False):
     try:
-        FlattenDialog(parent or mw, deck_id).exec()
+        FlattenDialog(parent or mw, deck_id, auto=auto).exec()
     except Exception as e:
         QMessageBox.critical(parent or mw, "复习量展平器", str(e))
+
+
+_AUTO_DONE = False
+
+
+def auto_start_plan(raw):
+    """启动自动展平该做什么：off 不处理 / need_cap 缺上限模式 / run 拉窗口。
+
+    只在上限削峰模式下自动执行：均摊模式会在启动时把整窗卡片重新摊一遍，
+    动静太大，不该由「启动即执行」触发。
+    """
+    s = sanitize_settings(raw if isinstance(raw, dict) else {})
+    if not s.get("auto_start"):
+        return "off"
+    if not s.get("auto_by_cards"):
+        return "need_cap"
+    return "run"
+
+
+def _auto_start_tick(tries=3):
+    """启动后探测设置：只有开了「启动时自动展平」才拉起窗口（内部仍要人工确认）。
+
+    Anki-Connect 在启动早期可能还没起好，读失败就退避重试，避免静默跳过。
+    """
+    global _AUTO_DONE
+    if _AUTO_DONE:
+        return
+
+    def work():
+        ac("version")        # 探活：连不上会抛，交给下面的重试
+        return load_json(F_SETTINGS, {})
+
+    def done(ok, v):
+        global _AUTO_DONE
+        if not ok:
+            if tries > 1:
+                QTimer.singleShot(5000, lambda: _auto_start_tick(tries - 1))
+            return
+        _AUTO_DONE = True
+        what = auto_start_plan(v)
+        if what == "run":
+            _open(mw, auto=True)
+        elif what == "need_cap":
+            QMessageBox.information(
+                mw, "复习量展平器",
+                "已开启「启动时自动展平」，但没有勾选「超上限即展平」，本次未执行。\n"
+                "启动时自动展平只用于每日上限模式，避免启动就把窗口内的卡重新均摊。")
+
+    run_bg(work, done, channel="auto_start")
 
 
 def _setup():
@@ -1589,6 +1689,11 @@ def _setup():
             a.triggered.connect(lambda: _open(mw, did))
             menu.addAction(a)
         gui_hooks.deck_browser_will_show_options_menu.append(_deck_menu)
+    except Exception:
+        pass
+    # 启动自动展平：等主界面与 Anki-Connect 就绪后再去问设置，失败会自己重试
+    try:
+        QTimer.singleShot(6000, _auto_start_tick)
     except Exception:
         pass
 

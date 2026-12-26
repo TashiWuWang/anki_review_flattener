@@ -436,6 +436,67 @@ def test_cap_scale_front_loaded():
     print("OK 上限大样本：476 张排成 %s（前 6 天）" % r["new_c"][:6])
 
 
+def test_auto_start_plan_gate():
+    """启动自动展平只在上限模式下执行，避免启动时整窗均摊。"""
+    mod = load_mod()
+    assert mod.auto_start_plan({}) == "off"
+    assert mod.auto_start_plan({"auto_start": True}) == "need_cap"
+    assert mod.auto_start_plan({"auto_start": True, "auto_by_cards": True}) == "run"
+    assert mod.auto_start_plan(None) == "off"
+    print("OK 启动闸门：未开启 off / 缺上限 need_cap / 齐备 run")
+
+
+def test_ask_auto_apply_confirms_once():
+    """启动自动展平：确认框点「是」→ 直接写入，不再弹第二次确认。"""
+    mod = load_mod()
+    dlg = make_dialog(mod)
+    dlg._status = lambda t: None
+    dlg._last = {"moves": [(1, TODAY, TODAY + 1)], "cards_per_day": 25}
+    got = {}
+    dlg.on_apply = lambda **kw: got.update(kw)
+    mod.QMessageBox.question = staticmethod(
+        lambda *a, **k: mod.QMessageBox.StandardButton.Yes)
+    dlg._ask_auto_apply()
+    assert got == {"confirm": False}, got
+    print("OK 启动展平：确认后走无二次确认的写入")
+
+
+def test_ask_auto_apply_skips_when_empty():
+    """没有卡需要调整时不打扰写入，直接说明并关窗。"""
+    mod = load_mod()
+    dlg = make_dialog(mod)
+    dlg._status = lambda t: None
+    dlg._last = {"moves": [], "cards_per_day": 25}
+    state = {"closed": False, "applied": False}
+    dlg.close = lambda: state.update(closed=True)
+    dlg.on_apply = lambda **kw: state.update(applied=True)
+    mod.QMessageBox.information = staticmethod(lambda *a, **k: None)
+    dlg._ask_auto_apply()
+    assert state["closed"] and not state["applied"], state
+    print("OK 启动展平：无调整时只说明不写入")
+
+
+def test_auto_start_setting_persists():
+    """启动开关要能持久化（默认关闭）。"""
+    mod = load_mod()
+    assert mod.sanitize_settings({"auto_start": 1})["auto_start"] is True
+    assert mod.sanitize_settings({})["auto_start"] is False
+    print("OK 启动开关：可持久化，默认关闭")
+
+
+def test_apply_source_tag_in_log():
+    mod = load_mod()
+    dlg = make_dialog(mod)
+    logs = [{"id": "b1", "time": "2026-12-26T09:00:00", "moves": [[1, 2, 3]],
+             "source": "auto"},
+            {"id": "b2", "time": "2026-12-26T10:00:00", "moves": [[4, 5, 6]]}]
+    dlg._apply_undo(logs)
+    texts = [t for t, _ in dlg.combo_undo.items]
+    assert any("自动" in t for t in texts), texts
+    assert any("手动" in t for t in texts), texts
+    print("OK 撤销历史：批次带自动/手动标签")
+
+
 def test_cap_overdue_goes_first():
     cards = [Card(1, TODAY - 3, deck="A"),
              Card(2, TODAY + 2, deck="A"),
@@ -525,11 +586,20 @@ class _Combo(object):
                 return i
         return -1
 
+    def findText(self, text):
+        for i, (t, _) in enumerate(self.items):
+            if t == text:
+                return i
+        return -1
+
     def setCurrentIndex(self, i):
         self.cur = i
 
     def currentData(self):
         return self.items[self.cur][1] if 0 <= self.cur < len(self.items) else None
+
+    def currentText(self):
+        return self.items[self.cur][0] if 0 <= self.cur < len(self.items) else ""
 
 
 class _Spin(object):
@@ -561,7 +631,10 @@ def make_dialog(mod):
     dlg._sim_timer = _Timer()
     dlg._deck_id = None
     dlg._decks = {}
+    dlg._logs = []
+    dlg._history_limit = lambda: 10
     dlg.combo_deck = _Combo()
+    dlg.combo_undo = _Combo()
     dlg.spin_depth = _Spin(1)
     dlg._status = lambda text: None
     dlg._snapshot = lambda: {"window_days": 7}
@@ -651,6 +724,11 @@ def main():
     test_cap_noop_when_under_limit()
     test_cap_overdue_goes_first()
     test_cap_scale_front_loaded()
+    test_auto_start_plan_gate()
+    test_ask_auto_apply_confirms_once()
+    test_ask_auto_apply_skips_when_empty()
+    test_auto_start_setting_persists()
+    test_apply_source_tag_in_log()
     test_sanitize_daily_cap_and_legacy_key()
     test_auto_toggle_disables_cap()
     test_changed_ignores_signal_args()
