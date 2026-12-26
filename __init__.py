@@ -812,6 +812,7 @@ class FlattenDialog(QDialog):
         checks.addStretch(1)
         lay.addLayout(checks)
         lay.addWidget(self.chk_include)
+        self._sync_auto_state()      # 未勾选展平时上限框先置灰，等设置读回来再校正
 
         row = QHBoxLayout()
         self.btn_sim = QPushButton("模拟展平")
@@ -1198,7 +1199,8 @@ class FlattenDialog(QDialog):
                              "未提前任何卡。" % (cap, moved))
             else:
                 notes.append("每日上限 %d 张：没有日期超过上限，未做调整。" % cap)
-        if d.get("deck_count", 0) > 1:
+        if d.get("deck_count", 0) > 1 and not r.get("cards_per_day"):
+            # 只有均摊模式才按子牌组分别均分；上限模式是逐日削峰，不能这么说明
             notes.append("按 %d 个子牌组分别均摊，各组每日数量差不超过 1 张。"
                          % d["deck_count"])
         if d.get("pending_today", 0):
