@@ -497,6 +497,36 @@ def test_apply_source_tag_in_log():
     print("OK 撤销历史：批次带自动/手动标签")
 
 
+def test_undo_list_newest_first():
+    """回滚批次按日期倒序：最新在最上面；已回滚的不占显示位。"""
+    mod = load_mod()
+    dlg = make_dialog(mod)
+    dlg._history_limit = lambda: 3
+    logs = [{"id": "old", "time": "2026-12-20T09:00:00", "moves": [[1, 2]]},
+            {"id": "mid", "time": "2026-12-24T09:00:00", "moves": [[3, 4]]},
+            {"id": "done", "time": "2026-12-26T08:00:00", "moves": [[5, 6]],
+             "rolled_back": True},
+            {"id": "new", "time": "2026-12-25T09:00:00", "moves": [[7, 8]]}]
+    dlg._apply_undo(logs)
+    texts = [t for t, _ in dlg.combo_undo.items]
+    body = texts[1:]
+    assert "done" not in " ".join(body), body
+    assert [t.split(" ")[0] for t in body] == ["new", "mid", "old"], body
+    print("OK 撤销列表：按日期倒序，回滚过的不占位")
+
+
+def test_load_all_logs_sorted_ascending():
+    """本地兜底批次是追加在末尾的，合并后必须按时间升序，裁剪「最后 N 条」才准。"""
+    mod = load_mod()
+    mod.load_json = lambda name, default: [
+        {"id": "a", "time": "2026-12-24T09:00:00"}]
+    mod.load_local_logs = lambda: [{"id": "b", "time": "2026-12-26T09:00:00"}]
+    ids = [e["id"] for e in mod.load_all_logs()]
+    assert ids == ["a", "b"], ids
+    assert [e["id"] for e in mod.load_all_logs()[-1:]] == ["b"]
+    print("OK 日志合并：按时间升序，取最后 N 条拿到的是最新批次")
+
+
 # ---------------- 按牌组存设置 ----------------
 def test_store_migrates_legacy_flat_settings():
     """旧版是一份扁平设置，读到时必须迁移成「上次那个牌组」的条目。"""
@@ -882,6 +912,8 @@ def main():
     test_ask_auto_apply_skips_when_empty()
     test_auto_start_setting_persists()
     test_apply_source_tag_in_log()
+    test_undo_list_newest_first()
+    test_load_all_logs_sorted_ascending()
     test_sanitize_daily_cap_and_legacy_key()
     test_auto_toggle_disables_cap()
     test_changed_ignores_signal_args()

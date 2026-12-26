@@ -318,8 +318,19 @@ def persist_logs(kept):
     return kept
 
 
+def log_sort_key(e):
+    """批次排序键：优先 time（ISO 串可直接比大小），缺失时退回 id 里的时间戳。"""
+    if not isinstance(e, dict):
+        return ""
+    return str(e.get("time") or e.get("id") or "")
+
+
 def load_all_logs():
-    """主日志 + 本地兜底合并，按 id 去重；主日志优先，避免重复显示同一批次。"""
+    """主日志 + 本地兜底合并，按 id 去重；主日志优先，避免重复显示同一批次。
+
+    返回按时间升序（旧 → 新）。兜底批次是追加在末尾的，只有排过序后用
+    「取最后 N 条」裁剪才真的是最新的 N 条。
+    """
     main = load_json(F_LOG, [])
     local = load_local_logs()
     if not isinstance(main, list):
@@ -333,6 +344,7 @@ def load_all_logs():
         if bid and bid not in seen:
             merged.append(e)
             seen.add(bid)
+    merged.sort(key=log_sort_key)
     return merged
 
 
@@ -1087,9 +1099,13 @@ class FlattenDialog(QDialog):
         cur = self.combo_undo.currentText()
         self.combo_undo.clear()
         self.combo_undo.addItem("选择批次...")
-        for e in self._logs[-self._history_limit():]:
-            if not isinstance(e, dict) or e.get("rolled_back"):
-                continue
+        # 日期倒序：最新的批次排在最上面。先滤掉已回滚的再取前 N 条，
+        # 否则刚回滚掉的批次会白占一个显示位；排序也不能依赖写入顺序，
+        # 本地兜底日志并入后它在列表里是追加在末尾的。
+        rows = [e for e in self._logs
+                if isinstance(e, dict) and not e.get("rolled_back")]
+        rows.sort(key=log_sort_key, reverse=True)
+        for e in rows[:self._history_limit()]:
             d = str(e.get("time", "")).split("T")[0]
             moves = e.get("moves", [])
             count = len(moves) if isinstance(moves, list) else 0
