@@ -662,7 +662,7 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
             elif idx < days:
                 due_days.setdefault(idx, []).append(c)
         diag["deck_count"] = len({c["deck"] for c in cards})
-        carried = 0
+        delayed = set()          # 按卡去重：同一张被连推多天只算一张
         for i in range(days):
             pool = carry + due_days.get(i, [])
             carry = []
@@ -671,7 +671,7 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
                 pool.sort(key=lambda c: (c["R"], c["due"]))
                 buckets[i].extend(pool[:per])
                 carry = pool[per:]
-                carried += len(carry)
+                delayed.update(c["id"] for c in carry)
             else:
                 buckets[i].extend(pool)
         overflow = len(carry)
@@ -679,7 +679,7 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
             # 窗口容量不够：余量压到最后一天，由通知行提示
             buckets[-1].extend(carry)
         diag["cap"] = per
-        diag["cap_carried"] = carried
+        diag["cap_carried"] = len(delayed)
         diag["cap_overflow"] = overflow
     else:
         # 均摊模式：按子牌组分别展平，组内按保留率从低到高占满自己的配额，
@@ -781,7 +781,7 @@ class FlattenDialog(QDialog):
         self.spin_cards = QSpinBox()
         self.spin_cards.setRange(CARDS_PER_DAY_MIN, CARDS_PER_DAY_MAX)
         self.spin_cards.setValue(DEFAULTS["daily_cap"])
-        self.spin_cards.setToolTip("每日复习量上限：勾选「每日超过上限时展平」后，"
+        self.spin_cards.setToolTip("每日复习量上限：勾选「超上限即展平」后，"
                                   "超过这个张数的卡只往后顺延，不提前任何卡。")
         self.spin_depth = QSpinBox()
         self.spin_depth.setRange(1, 5)
@@ -804,14 +804,17 @@ class FlattenDialog(QDialog):
         lay.addLayout(form)
 
         checks = QHBoxLayout()
-        self.chk_changes = QCheckBox("仅显示有变化的日期")
-        self.chk_auto = QCheckBox("每日超过上限时展平")
-        self.chk_include = QCheckBox("包含暂停卡（埋藏卡始终排除）")
-        checks.addWidget(self.chk_changes)
-        checks.addWidget(self.chk_auto)
+        checks.setSpacing(14)
+        self.chk_changes = QCheckBox("仅显示变化日期")
+        self.chk_changes.setToolTip("只列出展平前后数量不同、或有卡片对调的日期")
+        self.chk_auto = QCheckBox("超上限即展平")
+        self.chk_auto.setToolTip("每天不超过「上限卡数」：超出的卡顺延到后面有空的日期，不提前任何卡")
+        self.chk_include = QCheckBox("包含暂停卡")
+        self.chk_include.setToolTip("把暂停的复习卡一起展平，写入后自动恢复暂停；埋藏卡始终排除")
+        for w in (self.chk_changes, self.chk_auto, self.chk_include):
+            checks.addWidget(w)
         checks.addStretch(1)
         lay.addLayout(checks)
-        lay.addWidget(self.chk_include)
         self._sync_auto_state()      # 未勾选展平时上限框先置灰，等设置读回来再校正
 
         row = QHBoxLayout()
@@ -1040,7 +1043,7 @@ class FlattenDialog(QDialog):
             return DEFAULTS["daily_cap"]
 
     def _sync_auto_state(self):
-        """上限只在勾选「每日超过上限时展平」后生效，未勾选时置灰避免误解。"""
+        """上限只在勾选「超上限即展平」后生效，未勾选时置灰避免误解。"""
         auto = bool(self.chk_auto.isChecked())
         self.spin_cards.setEnabled(auto)
 

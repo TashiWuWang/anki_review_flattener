@@ -378,11 +378,12 @@ def test_cap_shifts_without_pulling_earlier():
     # 20 张挤在今天+1：每天只留 5 张，其余顺延到后面的空档
     assert r["new_c"] == [5, 5, 5, 5, 2], r["new_c"]
     assert sum(r["new_c"]) == r["total"] == 22
-    assert d["cap_carried"] == 36 and d["cap_overflow"] == 0, d
+    # cap_carried 按卡去重：20 张里留下 5 张，15 张被推迟（别按人次累计）
+    assert d["cap_carried"] == 15 and d["cap_overflow"] == 0, d
     # 上限模式的底线：任何卡的新到期日都不早于原到期日
     for cid, old, new in r["moves"]:
         assert new >= old, "上限模式把卡提前了：%s %s -> %s" % (cid, old, new)
-    print("OK 上限顺延：22 张排成 %s，顺延 %d 人次，无提前"
+    print("OK 上限顺延：22 张排成 %s，推迟 %d 张，无提前"
           % (r["new_c"], d["cap_carried"]))
 
 
@@ -406,6 +407,33 @@ def test_cap_noop_when_under_limit():
     assert r["diag"]["cap_carried"] == 0 and r["diag"]["cap_overflow"] == 0
     assert r["moves"] == [], "没有日期超上限时不应改动任何卡"
     print("OK 上限未触发：每天 3 张低于上限 10 张，方案为空")
+
+
+def test_cap_scale_front_loaded():
+    """贴近真实场景：476 张集中在头几天，上限 25、窗口 30 天。"""
+    day_counts = [120, 100, 80, 60, 50, 30, 20, 10, 4, 2]
+    decks = ["A::03 中药", "A::04 方剂", "A::05 针灸"]
+    cards, cid = [], 5000
+    for k, n in enumerate(day_counts, start=1):
+        for j in range(n):
+            cards.append(Card(cid, TODAY + k, deck=decks[j % 3]))
+            cid += 1
+    assert len(cards) == 476
+    ac = FakeAC(cards)
+    mod = load_mod()
+    mod.ac = ac
+    r = mod.compute_plan("A", 30, today=TODAY, anchor_date=None, cards_per_day=25)
+    d = r["diag"]
+    assert r["total"] == 476 == sum(r["new_c"]), (r["total"], sum(r["new_c"]))
+    # 除窗口装不下被压到的最后一天，每天都不能超过上限
+    assert max(r["new_c"][:-1]) <= 25, r["new_c"]
+    assert d["cap_overflow"] == 0, d
+    assert sum(r["old_c"]) + r["overdue"] == sum(r["new_c"])
+    for c, old, new in r["moves"]:
+        assert new >= old, "上限模式把卡提前了：%s %s -> %s" % (c, old, new)
+    for name, dr in r["deck_rows"].items():
+        assert sum(dr["old"]) + dr["overdue"] == sum(dr["new"]), name
+    print("OK 上限大样本：476 张排成 %s（前 6 天）" % r["new_c"][:6])
 
 
 def test_cap_overdue_goes_first():
@@ -622,6 +650,7 @@ def main():
     test_cap_overflow_piles_on_last_day()
     test_cap_noop_when_under_limit()
     test_cap_overdue_goes_first()
+    test_cap_scale_front_loaded()
     test_sanitize_daily_cap_and_legacy_key()
     test_auto_toggle_disables_cap()
     test_changed_ignores_signal_args()
