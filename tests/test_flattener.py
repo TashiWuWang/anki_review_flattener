@@ -497,6 +497,101 @@ def test_apply_source_tag_in_log():
     print("OK 撤销历史：批次带自动/手动标签")
 
 
+# ---------------- 按牌组存设置 ----------------
+def test_store_migrates_legacy_flat_settings():
+    """旧版是一份扁平设置，读到时必须迁移成「上次那个牌组」的条目。"""
+    mod = load_mod()
+    legacy = {"window_days": 30, "daily_cap": 25, "target_deck": "01 必背",
+              "auto_by_cards": True}
+    store = mod.normalize_store(legacy)
+    assert store["v"] == mod.SETTINGS_V
+    assert store["last_deck"] == "01 必背", store
+    s = mod.deck_settings(store, "01 必背")
+    assert s["window_days"] == 30 and s["daily_cap"] == 25 and s["auto_by_cards"] is True, s
+    # 脏数据不能炸
+    assert mod.normalize_store(None)["decks"] == {}
+    assert mod.normalize_store({"decks": {"A": "坏值"}})["decks"] == {}
+    print("OK 设置迁移：扁平旧格式 → 按牌组条目")
+
+
+def test_deck_settings_independent():
+    """两个牌组各存各的，互不覆盖；写入时顺手记住最后用的牌组。"""
+    mod = load_mod()
+    store = mod.normalize_store({})
+    store = mod.put_deck_settings(store, "01 必背", {"window_days": 30, "daily_cap": 25})
+    store = mod.put_deck_settings(store, "A::03 中药", {"window_days": 5, "daily_cap": 3})
+    assert store["last_deck"] == "A::03 中药", store["last_deck"]
+    a = mod.deck_settings(store, "01 必背")
+    b = mod.deck_settings(store, "A::03 中药")
+    c = mod.deck_settings(store, "")          # 全部牌组没存过 → 默认值
+    assert (a["window_days"], a["daily_cap"]) == (30, 25), a
+    assert (b["window_days"], b["daily_cap"]) == (5, 3), b
+    assert (c["window_days"], c["daily_cap"]) == (mod.DEFAULTS["window_days"],
+                                                  mod.DEFAULTS["daily_cap"]), c
+    # 越界值按 clamp 存
+    store = mod.put_deck_settings(store, "X", {"daily_cap": 99999, "window_days": 0})
+    s = mod.deck_settings(store, "X")
+    assert s["daily_cap"] == mod.CARDS_PER_DAY_MAX and s["window_days"] == 1, s
+    print("OK 按牌组设置：各存一份，互不影响")
+
+
+def test_new_deck_gets_visible_depth():
+    """没存过设置的深层牌组，要给一个能看见自己的牌组深度。"""
+    mod = load_mod()
+    store = mod.normalize_store({})
+    s = mod.deck_settings(store, "A::B::C")
+    assert s["deck_depth"] == mod.deck_level("A::B::C") == 3, s
+    assert s["target_deck"] == "A::B::C"
+    print("OK 新牌组：深度自动放到能看见它的层级")
+
+
+def test_auto_start_reads_last_deck_entry():
+    """启动自动展平要看「上次那个牌组」的条目，不能只看顶层。"""
+    mod = load_mod()
+    store = mod.normalize_store({"v": 2, "last_deck": "01 必背", "decks": {
+        "": {"auto_start": False},
+        "01 必背": {"auto_start": True, "auto_by_cards": True}}})
+    assert mod.auto_start_plan(store) == "run"
+    store = mod.put_deck_settings(store, "01 必背",
+                                  {"auto_start": True, "auto_by_cards": False})
+    assert mod.auto_start_plan(store) == "need_cap"
+    store = mod.put_deck_settings(store, "01 必背", {"auto_start": False,
+                                                     "auto_by_cards": True})
+    assert mod.auto_start_plan(store) == "off"
+    print("OK 启动判断：按上次牌组的条目决定")
+
+
+def test_deck_switch_saves_then_loads():
+    """切牌组：先把旧牌组的改动落盘，再载入新牌组的设置。"""
+    mod = load_mod()
+    dlg = make_dialog(mod)
+    dlg._store = mod.normalize_store({"v": 2, "last_deck": "A", "decks": {
+        "A": {"window_days": 30, "daily_cap": 25},
+        "B": {"window_days": 5, "daily_cap": 3}}})
+    dlg.combo_deck.addItem("全部牌组", "")
+    dlg.combo_deck.addItem("A", "A")
+    dlg.combo_deck.addItem("B", "B")
+    dlg._decks = {"A": 1, "B": 2}     # 切牌组后要按新深度重建下拉
+    order = []
+    dlg._settings_dirty = True
+    dlg._deck_key = "A"          # 控件里现在装的是 A 的设置（模拟初始化后的状态）
+    dlg._save_settings_debounced = lambda: order.append(("save", dlg._deck_key))
+    dlg._apply_widgets = lambda s: order.append(("load", s["target_deck"],
+                                                 s["window_days"], s["daily_cap"]))
+    dlg._changed = lambda *a, **k: None
+    dlg.combo_deck.setCurrentIndex(1)
+    dlg._on_deck_change()
+    assert order[0] == ("save", "A"), order          # 旧牌组先落盘
+    assert order[1] == ("load", "A", 30, 25), order
+    assert dlg._store["last_deck"] == "A"
+    dlg.combo_deck.setCurrentIndex(2)
+    dlg._on_deck_change()
+    assert order[2] == ("save", "A"), order
+    assert order[3] == ("load", "B", 5, 3), order
+    assert dlg._store["last_deck"] == "B"
+    print("OK 切牌组：先存旧再载新，设置跟着牌组走")
+
+
 def test_cap_overdue_goes_first():
     cards = [Card(1, TODAY - 3, deck="A"),
              Card(2, TODAY + 2, deck="A"),
@@ -631,6 +726,8 @@ def make_dialog(mod):
     dlg._sim_timer = _Timer()
     dlg._deck_id = None
     dlg._decks = {}
+    dlg._store = {"v": 2, "last_deck": "", "decks": {}}
+    dlg._deck_key = ""
     dlg._logs = []
     dlg._history_limit = lambda: 10
     dlg.combo_deck = _Combo()
@@ -691,22 +788,73 @@ def test_settings_write_race():
     print("OK 设置写盘：串行化 + 写盘期间的新改动不会丢")
 
 
-def test_apply_decks_deck_id_once():
+class _W(object):
+    """控件替身：value / isChecked 同一份值，够 _snapshot 用。"""
+
+    def __init__(self, v):
+        self.v = v
+
+    def value(self):
+        return self.v
+
+    def isChecked(self):
+        return self.v
+
+    def setValue(self, v):
+        self.v = v
+
+    def setChecked(self, v):
+        self.v = v
+
+    def setRange(self, *a):
+        pass
+
+    def setEnabled(self, b):
+        pass
+
+
+def test_payload_writes_into_current_deck():
+    """快照必须落到「控件里装的那个牌组」，不能落到下拉的新值上。"""
+    mod = load_mod()
+    dlg = make_dialog(mod)
+    dlg.spin_days, dlg.spin_cards = _W(30), _W(25)
+    dlg.spin_depth, dlg.spin_history = _W(1), _W(10)
+    dlg.chk_changes = dlg.chk_include = _W(False)
+    dlg.chk_auto = dlg.chk_start = _W(False)
+    dlg._snapshot = lambda: mod.FlattenDialog._snapshot(dlg)   # 用真实快照
+    dlg.combo_deck = _Combo()
+    dlg.combo_deck.addItem("A", "A")
+    dlg._deck_key = "A"
+    payload = dlg._settings_payload()
+    assert payload["decks"]["A"]["daily_cap"] == 25, payload
+    assert payload["last_deck"] == "A"
+    # 切到 B 后控件值不同：写入只能影响 B，A 那一份要保持原样
+    dlg.combo_deck.clear()
+    dlg.combo_deck.addItem("B", "B")
+    dlg._deck_key = "B"
+    dlg.spin_cards = _W(5)
+    dlg._settings_payload()
+    assert dlg._store["decks"]["A"]["daily_cap"] == 25, dlg._store
+    assert dlg._store["decks"]["B"]["daily_cap"] == 5, dlg._store
+    print("OK 快照落盘：按当前牌组的键写，不会串到别的牌组")
+
+
+def test_deck_id_resolves_once():
+    """右键牌组 id → 名字只解析一次，之后重建下拉不再被改回去。"""
     mod = load_mod()
     dlg = make_dialog(mod)
     decks = {"A": 1, "A::S": 2, "B": 3}
     dlg._deck_id = 2
-    dlg._apply_decks(decks, "")
+    assert mod.FlattenDialog._deck_name_by_id(dlg, decks, dlg._deck_id) == "A::S"
+    assert mod.FlattenDialog._deck_name_by_id(dlg, decks, 99) is None
+    assert mod.FlattenDialog._deck_name_by_id(dlg, decks, "坏值") is None
+    # 初始化后 _deck_id 被消费掉，深度重建不会覆盖用户选择
+    dlg._deck_key = "A::S"
+    dlg._apply_decks(decks, "A::S")
     assert dlg.combo_deck.currentData() == "A::S", dlg.combo_deck.items
-    assert dlg._deck_id is None, "右键牌组只应生效一次"
-    # 用户随后手动改成全部牌组，再改深度重建下拉，不能被改回 A::S
     dlg._apply_decks(decks, "")
     assert dlg.combo_deck.currentData() == "", dlg.combo_deck.items
-    # 匹配失败时保留，等下一次重建再试
-    dlg._deck_id = 99
-    dlg._apply_decks(decks, "")
-    assert dlg._deck_id == 99
-    print("OK 右键牌组：只消费一次，深度重建不再覆盖用户选择")
+    print("OK 右键牌组：id 只解析一次，重建下拉按传入的名字来")
 
 
 def main():
@@ -725,6 +873,11 @@ def main():
     test_cap_overdue_goes_first()
     test_cap_scale_front_loaded()
     test_auto_start_plan_gate()
+    test_store_migrates_legacy_flat_settings()
+    test_deck_settings_independent()
+    test_new_deck_gets_visible_depth()
+    test_auto_start_reads_last_deck_entry()
+    test_deck_switch_saves_then_loads()
     test_ask_auto_apply_confirms_once()
     test_ask_auto_apply_skips_when_empty()
     test_auto_start_setting_persists()
@@ -733,7 +886,8 @@ def main():
     test_auto_toggle_disables_cap()
     test_changed_ignores_signal_args()
     test_settings_write_race()
-    test_apply_decks_deck_id_once()
+    test_payload_writes_into_current_deck()
+    test_deck_id_resolves_once()
     print("\n全部通过")
 
 

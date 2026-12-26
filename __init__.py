@@ -126,6 +126,69 @@ def sanitize_settings(raw):
     return s
 
 
+# ==================== 按牌组保存的设置（JSON） ====================
+# 存的就是一个 JSON 文件（放在 Anki 媒体库，键名 F_SETTINGS）：
+#   {"v": 2, "last_deck": "01 必背",
+#    "decks": {"": {...}, "01 必背": {...}, "01 必背::03 中药": {...}}}
+# 键 "" 表示「全部牌组」。旧版是扁平的一份设置，读到时自动迁移成 decks[""]。
+SETTINGS_V = 2
+DEFAULT_DECK_KEY = ""
+
+
+def settings_key(deck):
+    """牌组名 → 存储键；全部牌组用空串。"""
+    return deck or DEFAULT_DECK_KEY
+
+
+def normalize_store(raw):
+    """把旧版扁平设置或任何脏数据整理成 {v, last_deck, decks}。"""
+    if not isinstance(raw, dict):
+        return {"v": SETTINGS_V, "last_deck": "", "decks": {}}
+    if isinstance(raw.get("decks"), dict):
+        decks = {}
+        for k, v in raw["decks"].items():
+            if isinstance(k, str) and isinstance(v, dict):
+                decks[k] = sanitize_settings(v)
+        return {"v": SETTINGS_V,
+                "last_deck": str(raw.get("last_deck") or ""),
+                "decks": decks}
+    if not raw:
+        return {"v": SETTINGS_V, "last_deck": "", "decks": {}}
+    # 旧格式：整份 JSON 就是一个牌组的设置
+    legacy = sanitize_settings(raw)
+    key = settings_key(legacy.get("target_deck"))
+    return {"v": SETTINGS_V, "last_deck": key, "decks": {key: legacy}}
+
+
+def deck_settings(store, deck=None):
+    """取某个牌组的设置；没存过就用默认值。
+
+    deck 传 None 表示「上次用的那个牌组」。新牌组按它的层级给一个能看见自己的
+    牌组深度，否则下拉里会找不到它。
+    """
+    store = normalize_store(store)
+    key = settings_key(store.get("last_deck") if deck is None else deck)
+    saved = store["decks"].get(key)
+    s = dict(DEFAULTS)
+    if isinstance(saved, dict):
+        s.update(saved)
+    s["target_deck"] = "" if key == DEFAULT_DECK_KEY else key
+    if key and saved is None:
+        s["deck_depth"] = max(1, min(5, deck_level(key)))
+    return sanitize_settings(s)
+
+
+def put_deck_settings(store, deck, snap):
+    """把当前控件值写进对应牌组的条目，并记住这是最后使用的牌组。"""
+    store = normalize_store(store)
+    key = settings_key(deck)
+    data = dict(snap) if isinstance(snap, dict) else {}
+    data["target_deck"] = "" if key == DEFAULT_DECK_KEY else key
+    store["decks"][key] = sanitize_settings(data)
+    store["last_deck"] = key
+    return store
+
+
 # ==================== 后台调用（核心修复） ====================
 def run_bg(fn, on_done=None, channel=None, owner=None):
     """
@@ -760,6 +823,8 @@ class FlattenDialog(QDialog):
         self._save_evt = None         # 在途写入的完成信号，关窗时要把顺序排清楚
         self._save_attempt = 0     # 写盘序号，用于忽略过期写入的回调
         self._decks = {}
+        self._store = {"v": SETTINGS_V, "last_deck": "", "decks": {}}
+        self._deck_key = ""            # 控件里现在装的是哪个牌组的设置
         self._logs = []
         self._channel = "sim:%d" % id(self)
         self._deck_channel = "decks:%d" % id(self)
@@ -864,7 +929,7 @@ class FlattenDialog(QDialog):
         self.spin_days.valueChanged.connect(self._changed)
         self.spin_cards.valueChanged.connect(self._changed)
         self.spin_depth.valueChanged.connect(self._on_depth)
-        self.combo_deck.currentIndexChanged.connect(self._changed)
+        self.combo_deck.currentIndexChanged.connect(self._on_deck_change)
         self.chk_include.stateChanged.connect(self._changed)
         self.chk_auto.stateChanged.connect(self._on_auto)
         self.spin_history.valueChanged.connect(self._on_history)
@@ -906,34 +971,93 @@ class FlattenDialog(QDialog):
                 self, "错误",
                 "无法连接 Anki-Connect：%s\n\n请确认插件已启用、端口为 %d。" % (data, AC_PORT))
             return
-        settings, decks, logs = data
-        s = sanitize_settings(settings)
+        raw, decks, logs = data
+        self._store = normalize_store(raw)
+        prev_last = self._store.get("last_deck") or ""
         self._decks = decks if isinstance(decks, dict) else {}
-        block = [self.spin_days, self.spin_cards, self.spin_depth, self.spin_history,
-                 self.combo_deck, self.chk_changes, self.chk_include, self.chk_auto,
-                 self.chk_start]
-        for w in block:
-            w.blockSignals(True)
-        self.spin_days.setValue(s["window_days"])
-        self.spin_cards.setValue(s["daily_cap"])
-        self.spin_depth.setValue(s["deck_depth"])
-        self.spin_history.setRange(1, HISTORY_LIMIT_MAX)
-        self.spin_history.setValue(s["history_limit"])
-        self.chk_changes.setChecked(s["only_changes"])
-        self.chk_include.setChecked(s["include_suspended"])
-        self.chk_auto.setChecked(s["auto_by_cards"])
-        self.chk_start.setChecked(s["auto_start"])
-        self._sync_auto_state()
+        # 右键菜单带来的牌组优先，否则回到上次用的那个牌组
+        target = self._deck_name_by_id(self._decks, self._deck_id)
+        if target is None:
+            target = self._store.get("last_deck") or ""
+        self._deck_id = None          # 只消费一次
+        s = deck_settings(self._store, target)
+        self._apply_widgets(s)
         self._apply_decks(self._decks, s["target_deck"])
-        for w in block:
-            w.blockSignals(False)
+        # 以最终落地的选中项为准（目标牌组可能已改名/合并）
+        self._deck_key = settings_key(self.combo_deck.currentData() or "")
+        self._store["last_deck"] = self._deck_key
+        self._settings_dirty = False  # 刚读回来的值不算待保存
+        self._settings_rev = 0
+        if self._deck_key != settings_key(prev_last):
+            # 右键菜单跳到了别的牌组：把「上次用的牌组」也记住，关窗时落盘
+            self._settings_dirty = True
         self.btn_retry.setVisible(False)
         self._apply_undo(logs)
         self._set_enabled(True)
         self._status("就绪")
         self.on_sim()
 
+    def _deck_name_by_id(self, decks, did):
+        """牌组 id → 牌组名；没匹配上返回 None。"""
+        if did is None:
+            return None
+        for name, val in (decks or {}).items():
+            if not isinstance(name, str):
+                continue
+            try:
+                if int(val) == int(did):
+                    return name
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def _apply_widgets(self, s):
+        """把一份设置灌进控件；全程阻断信号，避免触发重算和写盘。"""
+        block = [self.spin_days, self.spin_cards, self.spin_depth, self.spin_history,
+                 self.combo_deck, self.chk_changes, self.chk_include, self.chk_auto,
+                 self.chk_start]
+        for w in block:
+            w.blockSignals(True)
+        try:
+            self.spin_days.setValue(s["window_days"])
+            self.spin_cards.setValue(s["daily_cap"])
+            self.spin_depth.setValue(s["deck_depth"])
+            self.spin_history.setRange(1, HISTORY_LIMIT_MAX)
+            self.spin_history.setValue(s["history_limit"])
+            self.chk_changes.setChecked(s["only_changes"])
+            self.chk_include.setChecked(s["include_suspended"])
+            self.chk_auto.setChecked(s["auto_by_cards"])
+            self.chk_start.setChecked(s["auto_start"])
+            self._sync_auto_state()
+        finally:
+            for w in block:
+                w.blockSignals(False)
+
+    def _on_deck_change(self, *args):
+        """换目标牌组 = 换一套设置：先落当前牌组的改动，再载入新牌组的设置。
+
+        注意：信号到达时下拉已经是新牌组了，所以「写回哪个牌组」必须用
+        self._deck_key（控件里现在装的是谁的设置），不能用下拉的当前值，
+        否则旧值会被写进新牌组的条目里。
+        """
+        if self._settings_dirty:
+            self._save_settings_debounced()   # 快照取的是切换前的值，键是旧牌组
+        cur = self.combo_deck.currentData() or ""
+        s = deck_settings(self._store, cur)
+        self._deck_key = settings_key(cur)
+        self._apply_widgets(s)
+        # 每个牌组能记住自己的「牌组深度」，切过来后下拉要按新深度重建，
+        # 否则深层子牌组在下拉里看不见（当前选中项会被保留）
+        self._apply_decks(self._decks, s["target_deck"])
+        self._store["last_deck"] = self._deck_key
+        self._changed()
+
     def _apply_decks(self, decks, saved=""):
+        """按「牌组深度」重建下拉；saved 是重建后要保持选中的牌组。
+
+        右键菜单带来的牌组在初始化时已由 _deck_name_by_id 解析成名字传进来，
+        这里不再处理 id，避免深度重建时把用户的选择改回去。
+        """
         decks = decks if isinstance(decks, dict) else {}
         self.combo_deck.blockSignals(True)
         self.combo_deck.clear()
@@ -944,20 +1068,6 @@ class FlattenDialog(QDialog):
             if deck_level(name) <= depth:
                 self.combo_deck.addItem(
                     "    " * (deck_level(name) - 1) + name.split("::")[-1], name)
-        if self._deck_id is not None:
-            # 右键菜单带进来的牌组只在打开时生效一次：匹配成功就清空，
-            # 否则后续改「牌组深度」重建下拉时，会把用户手动选的牌组强行改回原牌组
-            for name, did in decks.items():
-                if not isinstance(name, str):
-                    continue
-                try:
-                    match = int(did) == int(self._deck_id)
-                except (TypeError, ValueError):
-                    match = False
-                if match:
-                    target = name
-                    self._deck_id = None   # 只消费一次；匹配失败则保留，等下次重建再试
-                    break
         # 深层牌组即使超出显示深度，也必须留在下拉里，否则选中项会被悄悄换掉
         if target and self.combo_deck.findData(target) < 0:
             self.combo_deck.addItem(target, target)
@@ -1010,7 +1120,7 @@ class FlattenDialog(QDialog):
             return
         self._settings_dirty = False
         rev = self._settings_rev
-        payload = self._snapshot()  # 必须在主线程取值，worker 不碰 Qt 对象
+        payload = self._settings_payload()  # 主线程取值 + 合并进对应牌组，worker 只碰这份拷贝
         self._save_attempt += 1
         attempt = self._save_attempt
         self._save_inflight = True
@@ -1097,6 +1207,15 @@ class FlattenDialog(QDialog):
                 "auto_by_cards": self.chk_auto.isChecked(),
                 "auto_start": self.chk_start.isChecked(),
                 "history_limit": self._history_limit()}
+
+    def _settings_payload(self):
+        """把当前控件值写进「控件里现在装的那个牌组」，返回可交给后台的整份 JSON 拷贝。
+
+        必须在主线程调用：控件取值、改 _store、深拷贝都在这里做完，
+        后台线程只负责把这份拷贝写到媒体库。
+        """
+        self._store = put_deck_settings(self._store, self._deck_key, self._snapshot())
+        return json.loads(json.dumps(self._store))
 
     # ---------- 模拟 ----------
     def on_sim(self):
@@ -1590,7 +1709,7 @@ class FlattenDialog(QDialog):
         # 避免 AnkiConnect 卡住时关窗要等满 REQUEST_TIMEOUT 秒
         if self._settings_dirty:
             self._settings_dirty = False
-            payload = self._snapshot()
+            payload = self._settings_payload()
             try:
                 # 不超过用户配置的全局超时，避免关窗反而等更久
                 timeout = min(CLOSE_SAVE_TIMEOUT, max(1, REQUEST_TIMEOUT))
@@ -1619,9 +1738,9 @@ def auto_start_plan(raw):
     """启动自动展平该做什么：off 不处理 / need_cap 缺上限模式 / run 拉窗口。
 
     只在上限削峰模式下自动执行：均摊模式会在启动时把整窗卡片重新摊一遍，
-    动静太大，不该由「启动即执行」触发。
+    动静太大，不该由「启动即执行」触发。设置按牌组存，这里用上次那个牌组的条目。
     """
-    s = sanitize_settings(raw if isinstance(raw, dict) else {})
+    s = deck_settings(raw, None)
     if not s.get("auto_start"):
         return "off"
     if not s.get("auto_by_cards"):
