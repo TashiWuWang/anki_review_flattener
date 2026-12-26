@@ -356,6 +356,112 @@ def test_persist_logs_fallback():
     print("OK 日志落盘：失败落本地兜底，成功清空兜底")
 
 
+# ---------------- 每日上限（只削峰，不提前） ----------------
+def cap_set(pile, later=(0, 0, 0)):
+    """pile 张全挤在 TODAY+1，later 是随后每天的张数。"""
+    cards, cid = [], 1000
+    for _ in range(pile):
+        cards.append(Card(cid, TODAY + 1, deck="A"))
+        cid += 1
+    for k, n in enumerate(later, start=2):
+        for _ in range(n):
+            cards.append(Card(cid, TODAY + k, deck="A"))
+            cid += 1
+    return cards
+
+
+def test_cap_shifts_without_pulling_earlier():
+    ac = FakeAC(cap_set(20, later=(2, 0, 0)))
+    mod = load_mod()
+    r = plan(ac, mod, cards_per_day=5)
+    d = r["diag"]
+    # 20 张挤在今天+1：每天只留 5 张，其余顺延到后面的空档
+    assert r["new_c"] == [5, 5, 5, 5, 2], r["new_c"]
+    assert sum(r["new_c"]) == r["total"] == 22
+    assert d["cap_carried"] == 36 and d["cap_overflow"] == 0, d
+    # 上限模式的底线：任何卡的新到期日都不早于原到期日
+    for cid, old, new in r["moves"]:
+        assert new >= old, "上限模式把卡提前了：%s %s -> %s" % (cid, old, new)
+    print("OK 上限顺延：22 张排成 %s，顺延 %d 人次，无提前"
+          % (r["new_c"], d["cap_carried"]))
+
+
+def test_cap_overflow_piles_on_last_day():
+    ac = FakeAC(cap_set(40))
+    mod = load_mod()
+    mod.ac = ac
+    r = mod.compute_plan("A", 3, today=TODAY, anchor_date=None, cards_per_day=5)
+    # 容量只有 15 张：前 14 张按上限排，剩下 25 张压到最后一天
+    assert r["new_c"][:2] == [5, 5], r["new_c"]
+    assert r["new_c"][2] == 30, r["new_c"]
+    assert r["diag"]["cap_overflow"] == 25, r["diag"]
+    print("OK 上限装不下：余量 %d 张压到最后一天" % r["diag"]["cap_overflow"])
+
+
+def test_cap_noop_when_under_limit():
+    ac = FakeAC(cap_set(3, later=(3, 3, 3)))
+    mod = load_mod()
+    r = plan(ac, mod, cards_per_day=10)
+    assert r["new_c"] == [3, 3, 3, 3, 0], r["new_c"]
+    assert r["diag"]["cap_carried"] == 0 and r["diag"]["cap_overflow"] == 0
+    assert r["moves"] == [], "没有日期超上限时不应改动任何卡"
+    print("OK 上限未触发：每天 3 张低于上限 10 张，方案为空")
+
+
+def test_cap_overdue_goes_first():
+    cards = [Card(1, TODAY - 3, deck="A"),
+             Card(2, TODAY + 2, deck="A"),
+             Card(3, TODAY + 3, deck="A")]
+    ac = FakeAC(cards)
+    mod = load_mod()
+    r = plan(ac, mod, cards_per_day=1)
+    new = dict((c, n) for c, _, n in r["moves"])
+    # 逾期卡先占今天的空档；后面没挤到上限的卡原样不动
+    assert new.get(1) == TODAY + r["start_r"], (new, r["start_r"])
+    assert 2 not in new and 3 not in new, new
+    assert r["new_c"] == [1, 0, 1, 1, 0], r["new_c"]
+    print("OK 上限排队：逾期卡优先占最早空档，未挤压的卡不动")
+
+
+def test_sanitize_daily_cap_and_legacy_key():
+    mod = load_mod()
+    s = mod.sanitize_settings({"daily_cap": 5000, "auto_by_cards": "true"})
+    assert s["daily_cap"] == mod.CARDS_PER_DAY_MAX and s["auto_by_cards"] is True, s
+    s = mod.sanitize_settings({"daily_cards": 12})      # 2.1.0 旧键名
+    assert s["daily_cap"] == 12, s
+    s = mod.sanitize_settings({"daily_cap": 0})
+    assert s["daily_cap"] == mod.CARDS_PER_DAY_MIN, s
+    s = mod.sanitize_settings(None)
+    assert s["daily_cap"] == mod.DEFAULTS["daily_cap"], s
+    print("OK 设置清洗：上限夹取 + 旧键 daily_cards 迁移")
+
+
+class _EnSpin(object):
+    def __init__(self, v):
+        self.v, self.enabled = v, None
+
+    def value(self):
+        return self.v
+
+    def setEnabled(self, b):
+        self.enabled = b
+
+
+def test_auto_toggle_disables_cap():
+    mod = load_mod()
+    dlg = make_dialog(mod)
+    dlg.spin_cards = _EnSpin(30)
+    dlg.chk_auto = _Check(False)
+    dlg._sync_auto_state()
+    assert dlg.spin_cards.enabled is False, "未勾选展平时上限输入框应置灰"
+    dlg.chk_auto = _Check(True)
+    dlg._sync_auto_state()
+    assert dlg.spin_cards.enabled is True
+    dlg.spin_cards = _EnSpin(9999)
+    assert dlg._cards_per_day() == mod.CARDS_PER_DAY_MAX
+    print("OK 勾选联动：上限框随开关启用，取值夹在 1..1000")
+
+
 # ---------------- 对话框纯逻辑（不建真实界面） ----------------
 class _Timer(object):
     def __init__(self):
@@ -404,6 +510,14 @@ class _Spin(object):
 
     def value(self):
         return self.v
+
+
+class _Check(object):
+    def __init__(self, on):
+        self.on = on
+
+    def isChecked(self):
+        return self.on
 
 
 def make_dialog(mod):
@@ -504,6 +618,12 @@ def main():
     test_all_ids_from_suspended_only()
     test_rollback_roundtrip()
     test_persist_logs_fallback()
+    test_cap_shifts_without_pulling_earlier()
+    test_cap_overflow_piles_on_last_day()
+    test_cap_noop_when_under_limit()
+    test_cap_overdue_goes_first()
+    test_sanitize_daily_cap_and_legacy_key()
+    test_auto_toggle_disables_cap()
     test_changed_ignores_signal_args()
     test_settings_write_race()
     test_apply_decks_deck_id_once()

@@ -49,7 +49,10 @@ POLL_MS = 20
 
 DEFAULTS = {"window_days": 7, "deck_depth": 1, "target_deck": "",
             "only_changes": True, "include_suspended": False,
+            "daily_cap": 30, "auto_by_cards": False,
             "history_limit": HISTORY_LIMIT_DEFAULT}
+CARDS_PER_DAY_MIN = 1
+CARDS_PER_DAY_MAX = 1000
 
 _seq = 0
 _batch_seq = 0
@@ -113,6 +116,10 @@ def sanitize_settings(raw):
                                 1, HISTORY_LIMIT_MAX)
     s["only_changes"] = as_bool(raw.get("only_changes"), s["only_changes"])
     s["include_suspended"] = as_bool(raw.get("include_suspended"), s["include_suspended"])
+    s["auto_by_cards"] = as_bool(raw.get("auto_by_cards"), s["auto_by_cards"])
+    # daily_cards 是 2.1.0 里的旧键名，语义同为「每日张数上限」，读到即迁移
+    s["daily_cap"] = as_int(raw.get("daily_cap", raw.get("daily_cards")),
+                            s["daily_cap"], CARDS_PER_DAY_MIN, CARDS_PER_DAY_MAX)
     s["target_deck"] = str(raw.get("target_deck") or "")
     return s
 
@@ -500,7 +507,10 @@ def calibrate_today(anchor_date=None):
     return None
 
 
-def compute_plan(root, days, include_suspended=False, today=None, anchor_date=None):
+def compute_plan(root, days, include_suspended=False, today=None, anchor_date=None,
+                 cards_per_day=0):
+    """cards_per_day > 0 时开启「每日上限」：每天不超过这个张数，
+    超出的卡只往后顺延到仍有空档的日子（不提前任何卡），窗口装不下时压到最后一天。"""
     deck_clause = (' deck:"%s"' % root.replace('"', '\\"')) if root else ""
     # 未勾选「包含暂停卡」时一并排除暂停 / 埋藏
     clause = deck_clause if include_suspended else deck_clause + " -is:suspended -is:buried"
@@ -516,7 +526,9 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
             "in_window": 0, "out_of_range": 0, "out_ids": [], "today": None,
             "pending_today": pending_today, "reviews_ok": True, "state_ok": True,
             "deck_count": 0, "non_review": 0, "susp_found": 0,
-            "susp_out": 0, "suspended_ok": True}
+            "susp_out": 0, "suspended_ok": True,
+            "cards_per_day": int(cards_per_day or 0), "place_days": days,
+            "cap_carried": 0, "cap_overflow": 0}
 
     # 一次范围查询把「逾期(负数) + 今天 + 窗口内未来」全部拿回。
     # deck:"A" 在 Anki 搜索里本来就匹配 A 及所有层级的子牌组，
@@ -542,7 +554,8 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
     empty = {"moves": [], "old_c": [0] * days, "new_c": [0] * days,
              "overdue": 0, "total": 0, "start_r": start_r,
              "today": today, "anchor_date": anchor_date, "diag": diag, "snap": {},
-             "deck_rows": {}}
+             "deck_rows": {}, "place_days": days,
+             "cards_per_day": int(cards_per_day or 0)}
     if not all_ids:
         diag["today"] = today
         return empty
@@ -634,20 +647,54 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
             diag["in_window"] += 1
 
     diag["overdue"] = overdue
-    # 按子牌组分别展平：组内按保留率从低到高占满自己的配额，
-    # 各组余数错开起点，因此组内每日差 <=1，合计也保持全局均分。
-    groups = {}
-    for c in cards:
-        groups.setdefault(c["deck"], []).append(c)
-    group_q = deck_quotas([(k, len(v)) for k, v in sorted(groups.items())], days)
-    diag["deck_count"] = len(groups)
+    place_days = days
+    diag["place_days"] = place_days
     buckets = [[] for _ in range(days)]
-    for deck in sorted(groups):
-        group = sorted(groups[deck], key=lambda c: (c["R"], -c["ivl"], c["due"]))
-        pos = 0
-        for i, n in enumerate(group_q[deck]):
-            buckets[i].extend(group[pos:pos + n])
-            pos += n
+    if cards_per_day > 0:
+        # 每日上限模式：卡片不提前，只把超过上限的那天顺延到后面的空档。
+        # 逾期积压先排队，随后按日期从早到晚依次吃掉容量。
+        per = int(cards_per_day)
+        due_days, carry = {}, []
+        for c in cards:
+            idx = c["r_old"] - start_r
+            if idx < 0:
+                carry.append(c)          # 逾期积压先于窗口内卡片安排
+            elif idx < days:
+                due_days.setdefault(idx, []).append(c)
+        diag["deck_count"] = len({c["deck"] for c in cards})
+        carried = 0
+        for i in range(days):
+            pool = carry + due_days.get(i, [])
+            carry = []
+            if len(pool) > per:
+                # 保留最该复习的（保留率低、到期早），其余顺延到后面还有空档的日子
+                pool.sort(key=lambda c: (c["R"], c["due"]))
+                buckets[i].extend(pool[:per])
+                carry = pool[per:]
+                carried += len(carry)
+            else:
+                buckets[i].extend(pool)
+        overflow = len(carry)
+        if carry:
+            # 窗口容量不够：余量压到最后一天，由通知行提示
+            buckets[-1].extend(carry)
+        diag["cap"] = per
+        diag["cap_carried"] = carried
+        diag["cap_overflow"] = overflow
+    else:
+        # 均摊模式：按子牌组分别展平，组内按保留率从低到高占满自己的配额，
+        # 各组余数错开起点，因此组内每日差 <=1，合计也保持全局均分。
+        groups = {}
+        for c in cards:
+            groups.setdefault(c["deck"], []).append(c)
+        group_q = deck_quotas([(k, len(v)) for k, v in sorted(groups.items())], days)
+        diag["deck_count"] = len(groups)
+        for deck in sorted(groups):
+            group = sorted(groups[deck], key=lambda c: (c["R"], -c["ivl"], c["due"]))
+            pos = 0
+            for i, n in enumerate(group_q[deck]):
+                buckets[i].extend(group[pos:pos + n])
+                pos += n
     target = [len(b) for b in buckets]
 
     moves = []
@@ -661,7 +708,8 @@ def compute_plan(root, days, include_suspended=False, today=None, anchor_date=No
     return {"moves": moves, "old_c": old_c, "new_c": target,
             "overdue": overdue, "total": len(cards), "start_r": start_r,
             "today": today, "anchor_date": anchor_date, "diag": diag, "snap": snap,
-            "deck_rows": deck_rows}
+            "deck_rows": deck_rows, "place_days": place_days,
+            "cards_per_day": int(cards_per_day or 0)}
 
 
 # ==================== 通知行自动换行 ====================
@@ -724,24 +772,46 @@ class FlattenDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(8)
-        form = QFormLayout()
-        self.spin_days = QSpinBox(); self.spin_days.setRange(1, 365)
-        self.spin_depth = QSpinBox(); self.spin_depth.setRange(1, 5)
+        # 两列并排：第一行「窗口天数 | 上限卡数」，第二行「牌组深度 | 保留批次」，
+        # 目标牌组独占一行（名字长，需要整行宽度）
+        form = QGridLayout()
+        form.setHorizontalSpacing(8)
+        self.spin_days = QSpinBox()
+        self.spin_days.setRange(1, 365)
+        self.spin_cards = QSpinBox()
+        self.spin_cards.setRange(CARDS_PER_DAY_MIN, CARDS_PER_DAY_MAX)
+        self.spin_cards.setValue(DEFAULTS["daily_cap"])
+        self.spin_cards.setToolTip("每日复习量上限：勾选「每日超过上限时展平」后，"
+                                  "超过这个张数的卡只往后顺延，不提前任何卡。")
+        self.spin_depth = QSpinBox()
+        self.spin_depth.setRange(1, 5)
         self.spin_history = QSpinBox()
         self.spin_history.setRange(1, HISTORY_LIMIT_MAX)
         self.spin_history.setValue(HISTORY_LIMIT_DEFAULT)
         self.combo_deck = QComboBox()
-        for label, w in [("窗口天数:", self.spin_days), ("牌组深度:", self.spin_depth),
-                         ("保留批次:", self.spin_history), ("目标牌组:", self.combo_deck)]:
-            form.addRow(label, w)
+        for col, (label, w) in enumerate([("窗口天数:", self.spin_days),
+                                          ("上限卡数:", self.spin_cards)]):
+            form.addWidget(QLabel(label), 0, col * 2)
+            form.addWidget(w, 0, col * 2 + 1)
+        for col, (label, w) in enumerate([("牌组深度:", self.spin_depth),
+                                          ("保留批次:", self.spin_history)]):
+            form.addWidget(QLabel(label), 1, col * 2)
+            form.addWidget(w, 1, col * 2 + 1)
+        form.addWidget(QLabel("目标牌组:"), 2, 0)
+        form.addWidget(self.combo_deck, 2, 1, 1, 3)
+        form.setColumnStretch(1, 1)
+        form.setColumnStretch(3, 1)
         lay.addLayout(form)
 
         checks = QHBoxLayout()
         self.chk_changes = QCheckBox("仅显示有变化的日期")
+        self.chk_auto = QCheckBox("每日超过上限时展平")
         self.chk_include = QCheckBox("包含暂停卡（埋藏卡始终排除）")
         checks.addWidget(self.chk_changes)
-        checks.addWidget(self.chk_include)
+        checks.addWidget(self.chk_auto)
+        checks.addStretch(1)
         lay.addLayout(checks)
+        lay.addWidget(self.chk_include)
 
         row = QHBoxLayout()
         self.btn_sim = QPushButton("模拟展平")
@@ -775,11 +845,14 @@ class FlattenDialog(QDialog):
         self.btn_undo.clicked.connect(self.on_undo)
         self.btn_retry.clicked.connect(self._retry_init)
         self.spin_days.valueChanged.connect(self._changed)
+        self.spin_cards.valueChanged.connect(self._changed)
         self.spin_depth.valueChanged.connect(self._on_depth)
         self.combo_deck.currentIndexChanged.connect(self._changed)
         self.chk_include.stateChanged.connect(self._changed)
+        self.chk_auto.stateChanged.connect(self._on_auto)
         self.spin_history.valueChanged.connect(self._on_history)
         self.chk_changes.stateChanged.connect(self._on_changes_toggle)
+        self._sync_auto_state()
 
         self._sim_timer = QTimer(self); self._sim_timer.setSingleShot(True)
         self._sim_timer.timeout.connect(self.on_sim)
@@ -817,16 +890,19 @@ class FlattenDialog(QDialog):
         settings, decks, logs = data
         s = sanitize_settings(settings)
         self._decks = decks if isinstance(decks, dict) else {}
-        block = [self.spin_days, self.spin_depth, self.spin_history, self.combo_deck,
-                 self.chk_changes, self.chk_include]
+        block = [self.spin_days, self.spin_cards, self.spin_depth, self.spin_history,
+                 self.combo_deck, self.chk_changes, self.chk_include, self.chk_auto]
         for w in block:
             w.blockSignals(True)
         self.spin_days.setValue(s["window_days"])
+        self.spin_cards.setValue(s["daily_cap"])
         self.spin_depth.setValue(s["deck_depth"])
         self.spin_history.setRange(1, HISTORY_LIMIT_MAX)
         self.spin_history.setValue(s["history_limit"])
         self.chk_changes.setChecked(s["only_changes"])
         self.chk_include.setChecked(s["include_suspended"])
+        self.chk_auto.setChecked(s["auto_by_cards"])
+        self._sync_auto_state()
         self._apply_decks(self._decks, s["target_deck"])
         for w in block:
             w.blockSignals(False)
@@ -955,6 +1031,22 @@ class FlattenDialog(QDialog):
         self._render_last()
         self._changed(resim=False)
 
+    def _cards_per_day(self):
+        try:
+            return max(CARDS_PER_DAY_MIN,
+                       min(CARDS_PER_DAY_MAX, int(self.spin_cards.value())))
+        except Exception:
+            return DEFAULTS["daily_cap"]
+
+    def _sync_auto_state(self):
+        """上限只在勾选「每日超过上限时展平」后生效，未勾选时置灰避免误解。"""
+        auto = bool(self.chk_auto.isChecked())
+        self.spin_cards.setEnabled(auto)
+
+    def _on_auto(self):
+        self._sync_auto_state()
+        self._changed()
+
     def _on_depth(self):
         saved = self.combo_deck.currentData() or ""
 
@@ -979,6 +1071,8 @@ class FlattenDialog(QDialog):
                 "target_deck": self.combo_deck.currentData() or "",
                 "only_changes": self.chk_changes.isChecked(),
                 "include_suspended": self.chk_include.isChecked(),
+                "daily_cap": self._cards_per_day(),
+                "auto_by_cards": self.chk_auto.isChecked(),
                 "history_limit": self._history_limit()}
 
     # ---------- 模拟 ----------
@@ -986,6 +1080,8 @@ class FlattenDialog(QDialog):
         root = self.combo_deck.currentData() or ""
         days = self.spin_days.value()
         include = self.chk_include.isChecked()
+        auto = self.chk_auto.isChecked()
+        cards_per_day = self._cards_per_day() if auto else 0
         # 主线程读 Anki 日界，避免后台线程碰 mw.col
         today, anchor_date = anki_day_info()
         self._status("正在计算…")
@@ -993,7 +1089,8 @@ class FlattenDialog(QDialog):
         if not getattr(self, "_write_busy", False):
             self.btn_apply.setEnabled(False)
             self.btn_undo.setEnabled(False)
-        run_bg(lambda: compute_plan(root, days, include, today, anchor_date),
+        run_bg(lambda: compute_plan(root, days, include, today, anchor_date,
+                                    cards_per_day),
                self._on_plan, channel=self._channel, owner=self)
 
     def _on_plan(self, ok, r):
@@ -1010,11 +1107,14 @@ class FlattenDialog(QDialog):
         self._moves, self._last = r["moves"], r
         self._render(r)
         d = r["diag"]
+        tail = ""
+        if r.get("cards_per_day"):
+            tail = " · 上限 %d 张" % int(r["cards_per_day"])
         self._status(
-            "今日待办 %d · 起点%s · 查到 %d · 窗口内 %d · 积压 %d · 共 %d 张，待调整 %d"
+            "今日待办 %d · 起点%s · 查到 %d · 窗口内 %d · 积压 %d · 共 %d 张，待调整 %d%s"
             % (d.get("pending_today", 0), "今天" if r["start_r"] == 0 else "明天",
                d["found"], d["in_window"], d["overdue"],
-               r["total"], len(r["moves"])))
+               r["total"], len(r["moves"]), tail))
 
     def _render_last(self):
         if self._last:
@@ -1085,6 +1185,19 @@ class FlattenDialog(QDialog):
 
         d = r["diag"]
         notes = []
+        if r.get("cards_per_day"):
+            # 上限模式：说明顺延了多少张；容量不够时提示最后一天超出的张数
+            cap = int(r["cards_per_day"])
+            moved = int(d.get("cap_carried") or 0)
+            over = int(d.get("cap_overflow") or 0)
+            if over:
+                notes.append("每日上限 %d 张，窗口装不下，已有 %d 张压到最后一天；"
+                             "增大窗口天数或上限后可摊开。" % (cap, over))
+            elif moved:
+                notes.append("每日上限 %d 张：%d 张超出上限的卡顺延到后面的日期，"
+                             "未提前任何卡。" % (cap, moved))
+            else:
+                notes.append("每日上限 %d 张：没有日期超过上限，未做调整。" % cap)
         if d.get("deck_count", 0) > 1:
             notes.append("按 %d 个子牌组分别均摊，各组每日数量差不超过 1 张。"
                          % d["deck_count"])
